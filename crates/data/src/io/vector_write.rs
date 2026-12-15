@@ -114,6 +114,34 @@ pub(crate) fn zipped_shapefile(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<
     Ok((crate::zip::write_within(&entries, limit)?, left_out))
 }
 
+/// A dataset in WGS 84 longitude/latitude, which a File Geodatabase is written in.
+fn in_lonlat(ds: &Dataset) -> Result<std::borrow::Cow<'_, Dataset>> {
+    Ok(if ds.coord_crs() == Crs::LonLat { std::borrow::Cow::Borrowed(ds) } else { std::borrow::Cow::Owned(project(ds, Crs::LonLat)?) })
+}
+
+/// A File Geodatabase, zipped for downloading: the dataset is its feature class or table (a
+/// class for each kind of geometry it mixes).
+pub(crate) fn filegdb_zip(ds: &Dataset, _crs: Crs, _limit: &Limit) -> Result<(Vec<u8>, usize)> {
+    let ds = in_lonlat(ds)?;
+    Ok((crate::source::filegdb::write::zip(&[&ds], &ds.name)?.0, 0))
+}
+
+/// A new File Geodatabase folder; an existing path is refused. Says what it renamed and split.
+pub(crate) fn filegdb(input: PathInput<'_>) -> Result<PathWritten> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ds = in_lonlat(input.ds)?;
+        let report = crate::source::filegdb::write::write(&[&ds], input.path)?;
+        let notes = report.notes.into_iter().map(crate::loss::Note::plain).collect();
+        Ok(PathWritten { left_out: 0, table: None, notes, declaration_changes: DeclarationChanges::Unchanged })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = input;
+        Err(DataError::Unsupported("a File Geodatabase folder in the browser (it downloads zipped)".into()))
+    }
+}
+
 pub(crate) struct PathInput<'a> {
     pub(super) ds: &'a Dataset,
     pub(super) path: &'a Path,

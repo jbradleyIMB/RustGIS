@@ -321,7 +321,21 @@ pub const FORMATS: &[Format] = &[
         ..READ
     },
     Format { name: "DWG", extensions: &["dwg"], read: Some(ReadBackend::Gdal), ..READ },
-    Format { name: "File Geodatabase", extensions: &["gdb"], read: Some(ReadBackend::Gdal), ..READ },
+    Format {
+        name: "File Geodatabase",
+        extensions: &["gdb"],
+        read: Some(ReadBackend::Gdal),
+        // A new folder, in WGS 84; zipped for downloading.
+        write: Some(Write {
+            dialog_order: Some(9),
+            streamed: false,
+            crs: CrsSupport::Wgs84,
+            path: PathWriter::Special(vector_write::filegdb),
+            requires_wkt: false,
+            ..Write::binary(ByteWriter::Binary(vector_write::filegdb_zip))
+        }),
+        ..READ
+    },
     Format { name: "MapInfo TAB", extensions: &["tab"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "OpenStreetMap XML", extensions: &["osm"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "GeoJSON Sequence", extensions: &["geojsonl", "geojsons"], read: Some(ReadBackend::Gdal), ..READ },

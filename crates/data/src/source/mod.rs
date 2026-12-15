@@ -17,6 +17,7 @@ pub mod edits;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod external;
 pub mod fgb;
+pub mod filegdb;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gdal;
 pub mod geodatabase;
