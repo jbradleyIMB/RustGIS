@@ -5338,6 +5338,10 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| class_order_choice(app, ui, &l, t));
             });
+            if !classes.is_empty() {
+                // Each value's colour is its own to choose, as in ArcGIS: say where.
+                ui.label(egui::RichText::new(tl!("Click a swatch to choose that value's color")).size(11.0).color(t.text_dim));
+            }
             legend_list(app, ui, &l, t);
         }
         Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
@@ -6649,7 +6653,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     // picked here is drawn (#2308).
                     let fill = e.symbol.fill;
                     let fill = hidden_fill_opacity(l, Some(class_ref)).map_or(fill, |a| fill.with_alpha(a));
-                    let (response, picked) = crate::widgets::rgba_button(ui, fill);
+                    let (response, picked) = crate::widgets::palette_button(ui, fill);
                     response.on_hover_text(tl!("Class color"));
                     if let Some(color) = picked {
                         // Keep FF too: six-digit polygon colours deliberately preserve translucency.
@@ -9511,7 +9515,7 @@ fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_
                     p
                 };
                 ui.horizontal(|ui| {
-                    let (response, picked) = crate::widgets::rgba_button(ui, row.color);
+                    let (response, picked) = crate::widgets::palette_button(ui, row.color);
                     response.on_hover_text(tl!("Class color"));
                     if let Some(color) = picked {
                         let params = with("color", json!(color.hex8()));
@@ -13504,6 +13508,51 @@ pub(crate) mod tests {
                 h.run_steps(3);
             }
         }
+    }
+
+    /// A class's colour picked from its palette, as in ArcGIS: one click on a preset recolours that
+    /// class only, at its opacity, in one undo step, and the popup closes; undo brings the old
+    /// colour back, and the preset is offered again under Recent.
+    #[test]
+    fn a_palette_preset_recolours_one_class_in_one_undo_step() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 800.0)).with_max_steps(64).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                finish_class_color_drag(app, ui);
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let fills = |h: &egui_kittest::Harness<'_, RustGisApp>| -> Vec<rustgis_engine::map::Rgba> {
+            h.state().session.map().layer(id).unwrap().renderer.legend().iter().map(|e| e.symbol.fill).collect()
+        };
+        let before = fills(&h);
+        let depth = h.state().session.undo_depth();
+        h.get_all_by_role(Role::ColorWell).next().unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("#0080FF").click();
+        h.run_steps(3);
+        let after = fills(&h);
+        let changed: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
+        assert_eq!(changed.len(), 1, "one class is recoloured: {before:?} -> {after:?}");
+        let i = changed[0];
+        assert_eq!(after[i], rustgis_engine::map::Rgba::new(0, 128, 255, before[i].a()), "the preset, at the class's opacity");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+        assert!(h.query_by_label("#0080FF").is_none(), "the popup closes once a preset is picked");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        h.run_steps(3);
+        assert_eq!(fills(&h), before, "undo restores the old colour");
+        // Reopened, the preset is offered twice: in the grid and under Recent.
+        h.get_all_by_role(Role::ColorWell).next().unwrap().click();
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("#0080FF").count(), 2, "the colour picked is offered again under Recent");
     }
 
     /// Numeric RGB edits at alpha zero keep the newly selected colour, not transparent black
