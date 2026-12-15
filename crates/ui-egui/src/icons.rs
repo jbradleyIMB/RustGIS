@@ -109,17 +109,19 @@ impl P<'_> {
             stroke: Stroke::new(self.w(1.2), self.ink).into(),
         }));
     }
+    /// Paper: a page or a table's white, dark grey in the dark theme. Asked of the theme, not
+    /// guessed from the ink, which may be a mid grey (the light theme's disabled text).
+    fn paper(&self) -> Color32 {
+        if self.p.ctx().global_style().visuals.dark_mode { Color32::from_gray(40) } else { Color32::WHITE }
+    }
     fn page(&self, x: f32, y: f32, w: f32, h: f32) {
         let f = 4.0;
-        self.fill(
-            &[(x, y), (x + w - f, y), (x + w, y + f), (x + w, y + h), (x, y + h)],
-            if self.ink.r() > 128 { Color32::from_gray(40) } else { Color32::WHITE },
-        );
+        self.fill(&[(x, y), (x + w - f, y), (x + w, y + f), (x + w, y + h), (x, y + h)], self.paper());
         self.closed(&[(x, y), (x + w - f, y), (x + w, y + f), (x + w, y + h), (x, y + h)], 1.3, self.ink);
         self.line(&[(x + w - f, y), (x + w - f, y + f), (x + w, y + f)], 1.1, self.ink);
     }
     fn table(&self, x: f32, y: f32, w: f32, h: f32) {
-        self.rect(x, y, w, h, Some(if self.ink.r() > 128 { Color32::from_gray(40) } else { Color32::WHITE }), None, 1.0);
+        self.rect(x, y, w, h, Some(self.paper()), None, 1.0);
         self.rect(x, y, w, 3.5, Some(self.acc), None, 1.0);
         self.rect(x, y, w, h, None, Some((1.3, self.ink)), 1.0);
         let rows = 3;
@@ -128,6 +130,14 @@ impl P<'_> {
             self.line(&[(x, yy), (x + w, yy)], 0.9, self.ink);
         }
         self.line(&[(x + w * 0.4, y + 3.5), (x + w * 0.4, y + h)], 0.9, self.ink);
+    }
+    /// A bookmark ribbon in the box `x, y, w, h` (the tab's notch and accent band scale with it).
+    fn bookmark(&self, x: f32, y: f32, w: f32, h: f32) {
+        let k = h / 18.0;
+        let outline = [(x, y), (x + w, y), (x + w, y + h), (x + w / 2.0, y + h - 5.0 * k), (x, y + h)];
+        self.fill(&outline, self.tint(60));
+        self.fill(&[(x, y), (x + w, y), (x + w, y + 5.0 * k), (x, y + 5.0 * k)], self.acc);
+        self.closed(&outline, 1.5, self.ink);
     }
     fn plus_badge(&self, x: f32, y: f32) {
         self.circle(x, y, 4.2, Some(Color32::from_rgb(0x16, 0x9A, 0x5A)), None);
@@ -154,6 +164,91 @@ impl P<'_> {
     }
 }
 
+/// The arrow for a route's maneuver (ink only): `straight`, `slight_right`, `right`,
+/// `sharp_right`, `uturn` and their left twins, `depart`, `arrive`, `roundabout`, `merge`.
+fn maneuver(p: &P, kind: &str) {
+    let ink = p.ink;
+    // An arrow head at `(x, y)` pointing along `a` (degrees clockwise from up).
+    let head = |x: f32, y: f32, a: f32| {
+        let (s, c) = (a.to_radians().sin(), a.to_radians().cos());
+        let at = |f: f32, side: f32| (x + s * f + c * side, y - c * f + s * side);
+        p.fill(&[at(2.2, 0.0), at(-3.0, 3.6), at(-3.0, -3.6)], ink);
+    };
+    match kind {
+        "depart" => {
+            p.fill(&[(12.0, 3.0), (19.0, 20.0), (12.0, 16.0)], ink);
+            p.fill(&[(12.0, 3.0), (12.0, 16.0), (5.0, 20.0)], ink);
+        }
+        "arrive" => {
+            p.line(&[(7.0, 21.0), (7.0, 3.0)], 2.0, ink);
+            p.fill(&[(7.0, 3.5), (18.0, 6.5), (7.0, 10.5)], ink);
+        }
+        "roundabout" => {
+            p.arc(12.0, 11.0, 5.0, 30.0, 300.0, 2.2, ink);
+            p.line(&[(12.0, 21.0), (12.0, 16.0)], 2.2, ink);
+            head(16.6, 6.6, 50.0);
+        }
+        "merge" => {
+            p.line(&[(7.0, 21.0), (7.0, 16.0), (12.0, 10.0), (12.0, 5.0)], 2.2, ink);
+            p.line(&[(17.0, 21.0), (17.0, 16.0), (12.0, 10.0)], 2.2, ink);
+            head(12.0, 4.5, 0.0);
+        }
+        "uturn_left" | "uturn" | "uturn_right" => {
+            // Up, around, and back down on the left (or the right).
+            let d = if kind == "uturn_right" { 1.0 } else { -1.0 };
+            p.line(&[(12.0 - 3.5 * d, 21.0), (12.0 - 3.5 * d, 10.0)], 2.2, ink);
+            let (a0, a1) = if d < 0.0 { (0.0, -180.0) } else { (180.0, 360.0) };
+            p.arc(12.0, 10.0, 3.5, a0, a1, 2.2, ink);
+            p.line(&[(12.0 + 3.5 * d, 10.0), (12.0 + 3.5 * d, 15.0)], 2.2, ink);
+            head(12.0 + 3.5 * d, 16.5, 180.0);
+        }
+        _ => {
+            let a: f32 = match kind {
+                "slight_right" => 40.0,
+                "right" => 90.0,
+                "sharp_right" => 135.0,
+                "slight_left" => -40.0,
+                "left" => -90.0,
+                "sharp_left" => -135.0,
+                _ => 0.0,
+            };
+            // A stem up from the bottom, then off in the new direction.
+            // Off-centre away from the turn (`signum` of 0 is 1: straight stays centred).
+            let side = if a == 0.0 { 0.0 } else { a.signum() * 2.5 };
+            let (x0, y0) = (12.0 - side, 12.5);
+            let len = if a.abs() > 100.0 { 6.0 } else { 7.5 };
+            let (x1, y1) = (x0 + a.to_radians().sin() * len, y0 - a.to_radians().cos() * len);
+            p.line(&[(x0, 21.0), (x0, y0), (x1, y1)], 2.2, ink);
+            head(x1, y1, a);
+        }
+    }
+}
+
+/// A key filled with `fill` and outlined with `ink`, on a disc of `backdrop` that keeps it clear of
+/// the icon it sits on: a command's sign-in, kept (green) or missing (red, and struck through, so
+/// the state doesn't rest on colour alone).
+pub fn key_badge(painter: &Painter, r: Rect, fill: Color32, ink: Color32, backdrop: Color32, missing: bool) {
+    let p = P { p: painter, r, ink, acc: fill };
+    p.circle(12.0, 12.0, 12.0, Some(backdrop), None);
+    // The bow, then the shaft and its two teeth: the outline first, the fill over it.
+    let shaft = [(9.5, 9.5), (19.5, 19.5)];
+    let teeth = [[(16.0, 16.0), (18.5, 13.5)], [(19.5, 19.5), (21.5, 17.5)]];
+    for (w, c) in [(4.6, ink), (2.4, fill)] {
+        p.line(&shaft, w, c);
+        for t in &teeth {
+            p.line(t, w, c);
+        }
+    }
+    p.circle(8.0, 8.0, 5.0, Some(fill), Some((1.4, ink)));
+    p.circle(7.0, 7.0, 1.6, Some(backdrop), None);
+    if missing {
+        // Across the key, on a gap of the backdrop that keeps it readable over the fill.
+        let slash = [(4.0, 20.0), (20.0, 4.0)];
+        p.line(&slash, 5.0, backdrop);
+        p.line(&slash, 2.2, ink);
+    }
+}
+
 /// Paints icon `name` into `r`. `ink` draws outlines, `accent` the colour parts.
 pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color32) {
     let p = P { p: painter, r, ink, acc: accent };
@@ -162,6 +257,15 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
     let amber = Color32::from_rgb(0xE5, 0x9E, 0x1A);
     let teal = Color32::from_rgb(0x0E, 0x93, 0x84);
     match name {
+        "directions" => {
+            // A road sign: a diamond with a turning arrow.
+            p.fill(&[(12.0, 2.0), (22.0, 12.0), (12.0, 22.0), (2.0, 12.0)], accent);
+            p.closed(&[(12.0, 2.0), (22.0, 12.0), (12.0, 22.0), (2.0, 12.0)], 1.4, ink);
+            let w = Color32::WHITE;
+            p.line(&[(9.0, 17.0), (9.0, 12.5), (10.0, 11.0), (15.0, 11.0)], 1.8, w);
+            p.fill(&[(14.0, 8.0), (17.5, 11.0), (14.0, 14.0)], w);
+        }
+        n if n.starts_with("maneuver_") => maneuver(&p, &n["maneuver_".len()..]),
         "explore" => {
             p.globe(10.0, 10.0, 7.5);
             p.cursor(12.5, 10.5, 0.85);
@@ -190,10 +294,40 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(12.0 - 4.5 * d, 12.0), (12.0 + 4.5 * d, 12.0)], 1.8, ink);
             p.line(&[(12.0 + 1.0 * d, 8.5), (12.0 + 4.5 * d, 12.0), (12.0 + 1.0 * d, 15.5)], 1.8, ink);
         }
-        "bookmark" => {
-            p.fill(&[(6.0, 3.0), (18.0, 3.0), (18.0, 21.0), (12.0, 16.0), (6.0, 21.0)], p.tint(60));
-            p.fill(&[(6.0, 3.0), (18.0, 3.0), (18.0, 8.0), (6.0, 8.0)], accent);
-            p.closed(&[(6.0, 3.0), (18.0, 3.0), (18.0, 21.0), (12.0, 16.0), (6.0, 21.0)], 1.5, ink);
+        "bookmark" => p.bookmark(6.0, 3.0, 12.0, 18.0),
+        // Export and Import Bookmarks (#351): the export arrow of Export Map and Export Layer,
+        // leaving the bookmark over its corner, or turned round, coming into it. A halo of paper
+        // keeps the arrow off the bookmark's outline.
+        "bookmark_export" | "bookmark_import" => {
+            p.bookmark(3.0, 2.0, 13.0, 18.0);
+            let (shaft, head) = if name == "bookmark_export" {
+                ([(14.0, 20.0), (21.5, 12.5)], [(17.0, 12.5), (21.5, 12.5), (21.5, 17.0)])
+            } else {
+                ([(21.5, 12.5), (14.0, 20.0)], [(14.0, 15.5), (14.0, 20.0), (18.5, 20.0)])
+            };
+            for (w, c) in [(3.6, p.paper()), (2.0, green)] {
+                p.line(&shaft, w, c);
+                p.line(&head, w, c);
+            }
+        }
+        // New and Update Bookmark (#351): the bookmark with a green badge on its corner, as New
+        // wears its plus: a plus, or an arrow turning.
+        "bookmark_new" | "bookmark_update" => {
+            p.bookmark(5.0, 2.0, 12.0, 18.0);
+            let (cx, cy, white) = (18.0, 18.0, Color32::WHITE);
+            p.circle(cx, cy, 5.0, Some(green), None);
+            if name == "bookmark_new" {
+                p.line(&[(cx - 2.8, cy), (cx + 2.8, cy)], 1.9, white);
+                p.line(&[(cx, cy - 2.8), (cx, cy + 2.8)], 1.9, white);
+            } else {
+                let r = 2.9;
+                p.arc(cx, cy, r, -150.0, 120.0, 1.6, white);
+                // The head at the arc's end, pointing on round the circle.
+                let a = 120.0f32.to_radians();
+                let (ex, ey) = (cx + r * a.cos(), cy + r * a.sin());
+                let (tx, ty, nx, ny) = (-a.sin(), a.cos(), a.cos(), a.sin());
+                p.fill(&[(ex + tx * 2.1, ey + ty * 2.1), (ex + nx * 1.8, ey + ny * 1.8), (ex - nx * 1.8, ey - ny * 1.8)], white);
+            }
         }
         "goto_xy" | "locate" => {
             p.circle(12.0, 9.0, 6.0, Some(if name == "locate" { red } else { accent }), Some((1.4, ink)));
@@ -215,6 +349,10 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
         }
         "add_data" => {
             p.layers(2.0, 5.0, 0.9);
+            p.plus_badge(18.0, 17.5);
+        }
+        "web_data" => {
+            p.globe(10.0, 10.0, 7.5);
             p.plus_badge(18.0, 17.5);
         }
         "add_folder" | "open" => {
@@ -274,6 +412,14 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.circle(12.0, 12.0, 9.0, Some(accent), None);
             p.circle(12.0, 7.5, 1.4, Some(Color32::WHITE), None);
             p.line(&[(12.0, 10.5), (12.0, 17.0)], 2.2, Color32::WHITE);
+        }
+        "message_log" => {
+            // A message bubble containing a log's severity dots and text lines.
+            p.closed(&[(3.0, 3.0), (21.0, 3.0), (21.0, 17.0), (11.0, 17.0), (6.0, 21.0), (6.0, 17.0), (3.0, 17.0)], 1.4, ink);
+            for (y, color) in [(7.0, red), (10.5, amber), (14.0, accent)] {
+                p.circle(6.5, y, 1.0, Some(color), None);
+                p.line(&[(10.0, y), (18.0, y)], 1.3, ink);
+            }
         }
         "help" => {
             p.circle(12.0, 12.0, 9.0, Some(accent), None);
@@ -344,6 +490,40 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(12.5, 7.0), (12.5, 12.0), (16.0, 14.0)], 1.6, ink);
             p.fill(&[(1.5, 9.5), (6.0, 9.5), (3.5, 13.5)], ink);
         }
+        "calendar" => {
+            // A page of a calendar: its rings over a band, and a day marked in the grid below.
+            p.rect(3.0, 5.0, 18.0, 16.0, Some(p.tint(30)), Some((1.4, ink)), 2.0);
+            p.line(&[(3.0, 9.5), (21.0, 9.5)], 1.4, ink);
+            p.line(&[(8.0, 3.0), (8.0, 7.0)], 1.6, ink);
+            p.line(&[(16.0, 3.0), (16.0, 7.0)], 1.6, ink);
+            for (x, y) in [(6.5, 13.0), (10.5, 13.0), (6.5, 17.0), (10.5, 17.0), (14.5, 17.0)] {
+                p.rect(x - 1.0, y - 1.0, 2.0, 2.0, Some(ink), None, 0.0);
+            }
+            p.rect(13.0, 11.5, 4.0, 3.5, Some(p.acc), None, 0.5);
+        }
+        "time_slider" => {
+            // A clock over a slider track with its thumb.
+            p.circle(12.0, 9.0, 7.0, Some(p.tint(40)), Some((1.4, ink)));
+            p.line(&[(12.0, 5.0), (12.0, 9.0), (15.0, 10.5)], 1.5, ink);
+            p.line(&[(2.0, 20.0), (22.0, 20.0)], 1.6, ink);
+            p.rect(14.0, 17.5, 3.5, 5.0, Some(p.acc), None, 1.0);
+        }
+        "time_off" => {
+            p.circle(12.0, 12.0, 8.0, Some(p.tint(30)), Some((1.4, ink)));
+            p.line(&[(12.0, 7.0), (12.0, 12.0), (15.5, 14.0)], 1.5, ink);
+            p.line(&[(4.0, 4.0), (20.0, 20.0)], 1.8, red);
+        }
+        "time_first" | "time_last" => {
+            let flip = |x: f32| if name == "time_last" { 24.0 - x } else { x };
+            p.line(&[(flip(6.0), 6.0), (flip(6.0), 18.0)], 2.0, ink);
+            p.fill(&[(flip(18.0), 6.0), (flip(8.0), 12.0), (flip(18.0), 18.0)], ink);
+        }
+        "time_prev" => p.fill(&[(17.0, 6.0), (7.0, 12.0), (17.0, 18.0)], ink),
+        "time_next" => p.fill(&[(7.0, 6.0), (17.0, 12.0), (7.0, 18.0)], ink),
+        "time_pause" => {
+            p.rect(6.5, 5.0, 4.0, 14.0, Some(ink), None, 1.0);
+            p.rect(13.5, 5.0, 4.0, 14.0, Some(ink), None, 1.0);
+        }
         "environments" | "settings" => {
             for i in 0..8 {
                 let a = (i as f32 * 45.0).to_radians();
@@ -365,6 +545,54 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
         "erase" => {
             p.polygon_shape(&[(2.0, 4.0), (16.0, 3.0), (20.0, 14.0), (9.0, 20.0)], 110);
             p.circle(16.0, 16.0, 6.0, Some(Color32::WHITE), Some((1.3, red)));
+        }
+        "intersect" => {
+            // Two overlapping polygons, only their shared part filled.
+            p.rect(9.0, 9.0, 6.0, 6.0, Some(accent), None, 0.0);
+            p.rect(3.0, 3.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+        }
+        "identity" => {
+            // Intersect's two squares, with all of the input's square kept: the overlap marked, the
+            // rest of the input lighter.
+            p.rect(3.0, 3.0, 12.0, 12.0, Some(p.tint(60)), None, 0.0);
+            p.rect(9.0, 9.0, 6.0, 6.0, Some(accent), None, 0.0);
+            p.rect(3.0, 3.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+        }
+        "union" => {
+            // Both squares kept, their shared part marked.
+            p.rect(3.0, 3.0, 12.0, 12.0, Some(p.tint(60)), None, 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, Some(p.tint(60)), None, 0.0);
+            p.rect(9.0, 9.0, 6.0, 6.0, Some(accent), None, 0.0);
+            p.rect(3.0, 3.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+        }
+        "symDiff" => {
+            // Both squares kept but their shared part, left empty.
+            p.rect(3.0, 3.0, 12.0, 12.0, Some(accent), None, 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, Some(accent), None, 0.0);
+            p.rect(9.0, 9.0, 6.0, 6.0, Some(p.paper()), None, 0.0);
+            p.rect(3.0, 3.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, None, Some((1.3, ink)), 0.0);
+        }
+        "updatePolygons" => {
+            // The input's square, the update's square laid over it whole.
+            p.rect(3.0, 3.0, 12.0, 12.0, Some(p.tint(60)), Some((1.3, ink)), 0.0);
+            p.rect(9.0, 9.0, 12.0, 12.0, Some(accent), Some((1.3, ink)), 0.0);
+        }
+        "split" => {
+            // One shape cut in two along a line, its halves apart.
+            p.polygon_shape(&[(2.0, 5.0), (10.5, 3.0), (10.5, 20.0), (4.0, 18.0)], 110);
+            p.polygon_shape(&[(13.5, 3.0), (22.0, 6.0), (20.0, 19.0), (13.5, 20.0)], 60);
+            p.line(&[(12.0, 1.0), (12.0, 23.0)], 1.3, red);
+        }
+        "near" => {
+            // A point, and the shortest line from it to a polygon.
+            p.polygon_shape(&[(12.0, 3.0), (21.0, 4.0), (20.0, 12.0), (13.0, 11.0)], 60);
+            p.line(&[(6.0, 18.0), (13.0, 11.0)], 1.2, ink);
+            p.circle(13.0, 11.0, 1.6, Some(ink), None);
+            p.circle(6.0, 18.0, 2.8, Some(red), Some((1.0, Color32::WHITE)));
         }
         "dissolve" => {
             p.polygon_shape(&[(2.0, 6.0), (12.0, 3.0), (22.0, 6.0), (20.0, 19.0), (4.0, 19.0)], 110);
@@ -499,6 +727,20 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             }
             p.rect(3.0, 3.0, 18.0, 18.0, Some(p.tint(110)), Some((1.3, ink)), 1.0);
         }
+        // A square over its soft shadow, down and to the right (#3734).
+        "drop_shadow" => {
+            for (grow, alpha) in [(2.0, 0.15), (1.0, 0.3), (0.0, 0.5)] {
+                p.rect(7.0 - grow, 7.0 - grow, 14.0 + 2.0 * grow, 14.0 + 2.0 * grow, Some(ink.gamma_multiply(alpha)), None, 2.0 + grow);
+            }
+            p.rect(3.0, 3.0, 14.0, 14.0, Some(p.tint(110)), Some((1.3, ink)), 1.0);
+        }
+        // A dot in a soft halo (#3734).
+        "outer_glow" => {
+            for (r, alpha) in [(10.0, 0.2), (8.0, 0.4), (6.5, 0.7)] {
+                p.circle(12.0, 12.0, r, Some(amber.gamma_multiply(alpha)), None);
+            }
+            p.circle(12.0, 12.0, 4.5, Some(red), Some((1.2, ink)));
+        }
         "scale_range" => {
             p.globe(12.0, 9.0, 5.5);
             p.line(&[(3.0, 19.0), (21.0, 19.0)], 1.6, ink);
@@ -562,6 +804,16 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             for (x, y) in [(3.0, 17.0), (6.0, 5.0), (18.0, 3.0), (21.0, 15.0), (12.0, 21.0)] {
                 p.rect(x - 1.6, y - 1.6, 3.2, 3.2, Some(Color32::WHITE), Some((1.0, ink)), 0.0);
             }
+        }
+        "vertices" => {
+            // A shape with one vertex dragged out of place.
+            p.line(&[(3.0, 19.0), (6.0, 6.0), (12.0, 11.0)], 1.4, ink);
+            p.line(&[(12.0, 11.0), (21.0, 19.0), (3.0, 19.0)], 1.4, ink);
+            p.line(&[(12.0, 11.0), (17.0, 3.0)], 1.0, accent);
+            for (x, y) in [(3.0, 19.0), (6.0, 6.0), (21.0, 19.0), (12.0, 11.0)] {
+                p.rect(x - 1.6, y - 1.6, 3.2, 3.2, Some(Color32::WHITE), Some((1.0, ink)), 0.0);
+            }
+            p.rect(15.0, 1.0, 4.0, 4.0, Some(accent), Some((1.0, Color32::WHITE)), 0.0);
         }
         "dark" => {
             p.circle(12.0, 12.0, 8.0, Some(Color32::from_rgb(0x3B, 0x44, 0x60)), None);
@@ -640,6 +892,25 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(12.0, 8.0), (12.0, 15.0)], 1.8, p.acc);
             p.line(&[(9.2, 12.4), (12.0, 15.2), (14.8, 12.4)], 1.8, p.acc);
         }
+        "replace" | "replace_all" => {
+            // The word and what takes its place: the old one as a bare letter, the new one in a box of the
+            // accent, as the other icons draw a thing (a box, its outline), and the action in green, as Export and Add
+            // draw theirs. The arrow alone for Replace (this match), with an asterisk for Replace All.
+            // Regular weight, not the semibold the other icons' letters take: it is the plain word.
+            painter.text(p.pt(6.0, 5.5), egui::Align2::CENTER_CENTER, "a", egui::FontId::proportional(14.0 * p.s()), ink);
+            if name == "replace_all" {
+                // An asterisk in the free corner: every match, as a code editor's pattern marks it.
+                for deg in [90.0_f32, 30.0, 150.0] {
+                    let (s, c) = deg.to_radians().sin_cos();
+                    p.line(&[(19.0 - 3.4 * c, 6.0 - 3.4 * s), (19.0 + 3.4 * c, 6.0 + 3.4 * s)], 1.7, green);
+                }
+            }
+            p.rect(9.5, 11.5, 14.0, 11.0, Some(accent), Some((1.3, ink)), 1.5);
+            p.text(16.5, 17.0, "b", 10.0, Color32::WHITE);
+            // From the old word down and over to the new one.
+            p.line(&[(6.0, 10.0), (6.0, 17.0), (7.2, 17.0)], 1.7, green);
+            p.fill(&[(6.8, 15.0), (9.3, 17.0), (6.8, 19.0)], green);
+        }
         "up" => p.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)], 1.8, ink),
         "down" => p.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], 1.8, ink),
         "logo" => {
@@ -677,6 +948,13 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
         "point_layer" => p.circle(12.0, 12.0, 5.0, Some(accent), Some((1.2, ink))),
         "line_layer" => p.line(&[(3.0, 17.0), (9.0, 8.0), (15.0, 15.0), (21.0, 6.0)], 2.2, accent),
         "polygon_layer" => p.polygon_shape(&[(3.0, 8.0), (11.0, 3.0), (21.0, 7.0), (19.0, 20.0), (5.0, 19.0)], 180),
+        // A block raised over the ground: what an extrusion stands on (Style › Extrusion › Base).
+        "extrusion_base" => {
+            p.line(&[(2.0, 20.0), (22.0, 20.0)], 1.4, ink);
+            p.line(&[(8.0, 19.0), (8.0, 14.0)], 1.0, p.tint(160));
+            p.line(&[(16.0, 19.0), (16.0, 14.0)], 1.0, p.tint(160));
+            p.rect(5.0, 4.0, 14.0, 9.0, Some(p.tint(110)), Some((1.3, ink)), 1.0);
+        }
         // A lit globe with an orbit: the 3D view.
         "globe_view" => {
             p.circle(11.0, 12.0, 8.0, Some(teal.gamma_multiply(0.85)), None);
@@ -689,6 +967,22 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 })
                 .collect();
             p.line(&orbit, 1.3, amber);
+        }
+        // A ringed planet: the celestial body switcher.
+        "planet" => {
+            let ring = |a0: f32, a1: f32| -> Vec<(f32, f32)> {
+                (0..=16)
+                    .map(|i| {
+                        let a = (a0 + (a1 - a0) * i as f32 / 16.0).to_radians();
+                        (12.0 + 10.5 * a.cos(), 12.5 + 3.4 * a.sin() - 2.6 * a.cos())
+                    })
+                    .collect()
+            };
+            // The ring's far half behind the planet, its near half in front.
+            p.line(&ring(180.0, 360.0), 1.3, ink);
+            p.circle(12.0, 12.0, 6.5, Some(amber.gamma_multiply(0.9)), Some((1.3, ink)));
+            p.circle(10.0, 9.8, 2.2, Some(Color32::from_white_alpha(80)), None);
+            p.line(&ring(0.0, 180.0), 1.3, ink);
         }
         // A grid of cells shaded low to high.
         "raster_layer" => {
@@ -800,6 +1094,12 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.rect(10.0, 14.0, 12.0, 7.0, Some(accent), None, 2.0);
             p.text(16.0, 17.5, "C:\\", 5.0, Color32::WHITE);
         }
+        "detach" => {
+            // A window, and an arrow leaving it at the top right: to a window of its own (#4113).
+            p.rect(3.0, 7.0, 14.0, 14.0, Some(p.tint(40)), Some((1.3, ink)), 2.0);
+            p.line(&[(10.0, 14.0), (20.0, 4.0)], 1.7, accent);
+            p.line(&[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)], 1.7, accent);
+        }
         "popup" => {
             p.rect(3.0, 3.0, 18.0, 12.0, Some(p.tint(50)), Some((1.3, ink)), 2.0);
             p.fill(&[(8.0, 15.0), (13.0, 15.0), (9.0, 20.0)], ink);
@@ -810,6 +1110,24 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             paint(painter, r, "label", ink, accent);
             p.rect(14.0, 14.5, 8.0, 7.0, Some(amber), Some((1.0, ink)), 1.0);
             p.arc(18.0, 14.5, 2.6, 180.0, 360.0, 1.3, ink);
+        }
+        "lock" => {
+            p.rect(5.0, 11.0, 14.0, 10.0, Some(p.tint(60)), Some((1.4, ink)), 1.5);
+            p.arc(12.0, 11.0, 4.5, 180.0, 360.0, 1.8, ink);
+            p.circle(12.0, 16.0, 1.4, Some(ink), None);
+        }
+        "label_properties" => {
+            // The label with a gear at its lower right: its settings (the Labeling pane).
+            paint(painter, r, "label", ink, accent);
+            // At the corner, clear of the text: the teeth are turned so that a gap, not a tooth,
+            // faces the "c", and only the body reaches towards it.
+            let (cx, cy) = (18.8, 18.8);
+            for i in 0..8 {
+                let a = (i as f32 * 45.0 + 22.5).to_radians();
+                p.line(&[(cx + 3.0 * a.cos(), cy + 3.0 * a.sin()), (cx + 5.0 * a.cos(), cy + 5.0 * a.sin())], 1.9, ink);
+            }
+            p.circle(cx, cy, 3.6, Some(accent), Some((1.0, ink)));
+            p.circle(cx, cy, 1.25, Some(Color32::WHITE), None);
         }
         "label_pause" => {
             paint(painter, r, "label", ink, accent);
@@ -842,6 +1160,10 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
         "g_line" => {
             p.line(&[(3.0, 19.0), (10.0, 8.0), (15.0, 14.0), (21.0, 5.0)], 1.8, ink);
         }
+        "g_arrow" => {
+            p.line(&[(4.0, 20.0), (16.0, 8.0)], 1.8, ink);
+            p.fill(&[(21.0, 3.0), (11.5, 6.5), (17.5, 12.5)], ink);
+        }
         "g_curve" => {
             let pts: Vec<(f32, f32)> = (0..=20)
                 .map(|i| {
@@ -858,6 +1180,26 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
         "g_lasso" => {
             p.polygon_shape(&[(4.0, 10.0), (7.0, 5.0), (13.0, 4.0), (19.0, 7.0), (20.0, 13.0), (15.0, 17.0), (8.0, 16.0)], 50);
             p.line(&[(8.0, 16.0), (7.0, 20.0), (9.0, 22.0)], 1.3, ink);
+        }
+        "no_fill" => p.rect(3.0, 4.0, 18.0, 16.0, None, Some((1.6, ink)), 0.0),
+        "restore_fill" => {
+            // No Fill's outline filled again, and Undo's arrow over its corner: the fill put back.
+            p.rect(3.0, 8.0, 14.0, 13.0, Some(p.tint(150)), Some((1.6, ink)), 0.0);
+            paint(painter, Rect::from_min_size(p.pt(10.0, 0.0), r.size() * 0.6), "undo", ink, accent);
+        }
+        "reload" => {
+            // Two arrows chasing round a circle: read again from the source.
+            p.arc(12.0, 12.0, 7.5, 200.0, 340.0, 1.8, ink);
+            p.arc(12.0, 12.0, 7.5, 20.0, 160.0, 1.8, ink);
+            let head = |a: f32, turn: f32| {
+                let (c, s) = (a.to_radians().cos(), a.to_radians().sin());
+                let (x, y) = (12.0 + 7.5 * c, 12.0 + 7.5 * s);
+                // Pointing along the circle, the way it turns.
+                let (tx, ty) = (-s * turn, c * turn);
+                p.fill(&[(x + tx * 3.5, y + ty * 3.5), (x + c * 2.6, y + s * 2.6), (x - c * 2.6, y - s * 2.6)], accent);
+            };
+            head(340.0, 1.0);
+            head(160.0, 1.0);
         }
         "g_rect" => {
             p.rect(3.0, 6.0, 18.0, 12.0, Some(p.tint(70)), Some((1.4, ink)), 0.5);
@@ -893,6 +1235,99 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.arc(15.0, 15.0, 5.0, 200.0, 520.0, 1.5, accent);
             p.fill(&[(19.5, 9.5), (21.5, 13.5), (17.0, 12.5)], accent);
         }
+        "database" => {
+            p.rect(4.0, 5.0, 16.0, 14.0, Some(p.tint(110)), None, 0.0);
+            p.line(&[(4.0, 5.0), (4.0, 19.0)], 1.3, ink);
+            p.line(&[(20.0, 5.0), (20.0, 19.0)], 1.3, ink);
+            let rim = |y: f32, sides: std::ops::RangeInclusive<i32>| -> Vec<(f32, f32)> {
+                sides.map(|i| (i as f32 * 15.0).to_radians()).map(|a| (12.0 + 8.0 * a.cos(), y + 3.0 * a.sin())).collect()
+            };
+            p.fill(&rim(19.0, 0..=12), p.tint(110));
+            for y in [10.0, 14.5, 19.0] {
+                p.line(&rim(y, 0..=12), 1.2, ink);
+            }
+            p.fill(&rim(5.0, 0..=23), accent);
+            p.closed(&rim(5.0, 0..=23), 1.2, ink);
+        }
+        "link" => {
+            // Two links of a chain, the second through the first.
+            p.arc(8.0, 12.0, 5.0, 60.0, 300.0, 2.4, accent);
+            p.arc(16.0, 12.0, 5.0, -120.0, 120.0, 2.4, accent);
+            p.line(&[(8.0, 12.0), (16.0, 12.0)], 2.2, ink);
+        }
+        "bucket" => {
+            p.arc(12.0, 8.0, 8.0, 180.0, 360.0, 1.4, ink);
+            p.fill(&[(4.0, 8.0), (20.0, 8.0), (17.5, 21.0), (6.5, 21.0)], p.tint(110));
+            p.closed(&[(4.0, 8.0), (20.0, 8.0), (17.5, 21.0), (6.5, 21.0)], 1.4, ink);
+            p.line(&[(4.8, 12.0), (19.2, 12.0)], 1.8, accent);
+        }
+        "cube" => {
+            // A block of cells, cut in two along each edge.
+            p.fill(&[(12.0, 2.0), (21.0, 7.0), (12.0, 12.0), (3.0, 7.0)], p.tint(60));
+            p.fill(&[(3.0, 7.0), (12.0, 12.0), (12.0, 22.0), (3.0, 17.0)], p.tint(110));
+            p.fill(&[(12.0, 12.0), (21.0, 7.0), (21.0, 17.0), (12.0, 22.0)], p.tint(180));
+            p.closed(&[(12.0, 2.0), (21.0, 7.0), (21.0, 17.0), (12.0, 22.0), (3.0, 17.0), (3.0, 7.0)], 1.3, ink);
+            p.line(&[(3.0, 7.0), (12.0, 12.0), (21.0, 7.0)], 1.2, ink);
+            p.line(&[(12.0, 12.0), (12.0, 22.0)], 1.2, ink);
+            p.line(&[(3.0, 12.0), (12.0, 17.0), (21.0, 12.0)], 0.9, ink);
+            p.line(&[(7.5, 4.5), (16.5, 9.5), (16.5, 19.5)], 0.9, ink);
+            p.line(&[(16.5, 4.5), (7.5, 9.5), (7.5, 19.5)], 0.9, ink);
+        }
+        "drawing" => {
+            // A drafting triangle, its inside cut out.
+            p.fill(&[(4.0, 3.0), (21.0, 20.0), (4.0, 20.0)], p.tint(130));
+            p.closed(&[(4.0, 3.0), (21.0, 20.0), (4.0, 20.0)], 1.4, ink);
+            p.fill(&[(8.0, 12.0), (12.5, 16.5), (8.0, 16.5)], p.paper());
+            p.closed(&[(8.0, 12.0), (12.5, 16.5), (8.0, 16.5)], 1.1, ink);
+        }
+        "table_edit" => {
+            p.table(2.0, 4.0, 17.0, 15.0);
+            p.line(&[(21.0, 11.0), (14.0, 18.0)], 4.4, ink);
+            p.line(&[(21.0, 11.0), (14.0, 18.0)], 2.4, amber);
+            p.fill(&[(12.0, 21.0), (12.6, 17.4), (15.6, 20.4)], ink);
+        }
+        "connection" => {
+            // A plug and its cord.
+            p.line(&[(9.0, 2.0), (9.0, 8.0)], 1.8, ink);
+            p.line(&[(15.0, 2.0), (15.0, 8.0)], 1.8, ink);
+            p.fill(&[(5.5, 7.5), (18.5, 7.5), (18.5, 11.0), (15.5, 15.5), (8.5, 15.5), (5.5, 11.0)], accent);
+            p.closed(&[(5.5, 7.5), (18.5, 7.5), (18.5, 11.0), (15.5, 15.5), (8.5, 15.5), (5.5, 11.0)], 1.3, ink);
+            p.line(&[(12.0, 15.5), (12.0, 22.0)], 1.8, ink);
+        }
+        "observation" => {
+            // Binoculars.
+            for x in [7.0, 17.0] {
+                p.rect(x - 2.5, 4.0, 5.0, 8.0, Some(p.tint(110)), Some((1.3, ink)), 1.0);
+                p.circle(x, 15.5, 5.0, Some(p.tint(110)), Some((1.4, ink)));
+                p.circle(x, 15.5, 2.2, Some(accent), None);
+            }
+            p.rect(9.5, 8.0, 5.0, 3.0, Some(ink), None, 0.0);
+        }
+        "keyboard" => {
+            p.rect(1.5, 5.5, 21.0, 13.0, Some(p.tint(40)), Some((1.3, ink)), 2.0);
+            for x in [4.0, 8.5, 13.0, 17.5] {
+                p.rect(x, 8.0, 2.5, 2.2, Some(ink), None, 0.4);
+                p.rect(x, 11.3, 2.5, 2.2, Some(ink), None, 0.4);
+            }
+            p.rect(7.0, 14.7, 10.0, 1.8, Some(accent), None, 0.4);
+        }
+        "quick_access" => {
+            // A toolbar of buttons, one being added.
+            p.rect(1.5, 5.0, 21.0, 9.0, Some(p.tint(40)), Some((1.3, ink)), 2.0);
+            for x in [4.0, 10.0, 16.0] {
+                p.rect(x, 7.5, 4.0, 4.0, Some(accent), None, 0.8);
+            }
+            p.plus_badge(18.0, 18.0);
+        }
+        "project_globe" | "project_layers" => {
+            paint(painter, r, "open", ink, accent);
+            p.circle(17.0, 17.0, 6.2, Some(p.paper()), None);
+            if name == "project_globe" {
+                p.globe(17.0, 17.0, 5.0);
+            } else {
+                p.layers(12.0, 13.0, 0.5);
+            }
+        }
         "graphics_layer" => {
             p.layers(2.0, 4.0, 0.9);
             p.circle(17.0, 16.0, 4.0, Some(accent), Some((1.2, ink)));
@@ -919,6 +1354,42 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 p.line(&[(12.0, y), (18.0, y)], 1.1, ink);
             }
         }
+        // A ridge's profile over its base and distance ticks, a dashed section line above it.
+        "layout_profile" => {
+            let ridge = [(3.0, 15.0), (6.0, 12.0), (9.0, 13.0), (12.5, 7.0), (15.5, 10.0), (18.0, 9.0), (21.0, 14.0)];
+            for w in ridge.windows(2) {
+                if let [a, b] = w {
+                    p.fill(&[(a.0, 17.0), *a, *b, (b.0, 17.0)], p.tint(60));
+                }
+            }
+            p.line(&ridge, 1.4, ink);
+            p.line(&[(3.0, 17.0), (21.0, 17.0)], 1.2, ink);
+            for x in [3.0, 9.0, 15.0, 21.0] {
+                p.line(&[(x, 17.0), (x, 19.5)], 1.0, ink);
+            }
+            for x in [3.0, 8.0, 13.0, 18.0] {
+                p.line(&[(x, 4.0), (x + 3.0, 4.0)], 1.3, accent);
+            }
+        }
+        // A gradient bar over its tick marks.
+        "colorbar" => {
+            for i in 0..9 {
+                let t = i as f32 / 8.0;
+                p.rect(3.0 + i as f32 * 2.0, 5.0, 2.2, 7.0, Some(accent.lerp_to_gamma(amber, t)), None, 0.0);
+            }
+            p.rect(3.0, 5.0, 18.0, 7.0, None, Some((1.2, ink)), 0.5);
+            for x in [3.6, 12.0, 20.4] {
+                p.line(&[(x, 12.0), (x, 15.0)], 1.1, ink);
+                p.line(&[(x - 1.6, 18.5), (x + 1.6, 18.5)], 1.3, ink);
+            }
+        }
+        "extension" => {
+            // A puzzle piece with an on/off switch.
+            p.rect(2.5, 4.5, 12.0, 11.0, Some(p.tint(40)), Some((1.3, ink)), 2.0);
+            p.circle(8.5, 4.0, 2.4, Some(accent), Some((1.2, ink)));
+            p.rect(10.0, 15.0, 12.0, 6.5, Some(green), Some((1.1, ink)), 3.25);
+            p.circle(18.75, 18.25, 2.2, Some(Color32::WHITE), None);
+        }
         "plugin" | "plugin_add" => {
             // A puzzle piece: a body with two knobs.
             p.rect(3.5, 7.5, 13.0, 13.0, Some(p.tint(40)), Some((1.3, ink)), 2.0);
@@ -936,8 +1407,22 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
 
 /// Every icon name, for the gallery test.
 pub const ALL: &[&str] = &[
+    "directions",
+    "maneuver_straight",
+    "maneuver_slight_right",
+    "maneuver_right",
+    "maneuver_sharp_right",
+    "maneuver_uturn",
+    "maneuver_slight_left",
+    "maneuver_left",
+    "maneuver_sharp_left",
+    "maneuver_depart",
+    "maneuver_arrive",
+    "maneuver_roundabout",
+    "maneuver_merge",
     "plugin",
     "plugin_add",
+    "extension",
     "explore",
     "zoom_full",
     "zoom_world",
@@ -947,12 +1432,29 @@ pub const ALL: &[&str] = &[
     "prev_extent",
     "next_extent",
     "bookmark",
+    "bookmark_new",
+    "bookmark_export",
+    "bookmark_import",
+    "bookmark_update",
     "goto_xy",
     "locate",
     "basemap",
     "add_data",
+    "web_data",
     "add_folder",
     "open",
+    "database",
+    "link",
+    "bucket",
+    "cube",
+    "drawing",
+    "table_edit",
+    "connection",
+    "observation",
+    "keyboard",
+    "quick_access",
+    "project_globe",
+    "project_layers",
     "select",
     "select_attr",
     "select_loc",
@@ -961,10 +1463,12 @@ pub const ALL: &[&str] = &[
     "measure",
     "measure_area",
     "identify",
+    "message_log",
     "about",
     "help",
     "label",
     "label_off",
+    "label_properties",
     "new_map",
     "map",
     "new_layout",
@@ -974,17 +1478,34 @@ pub const ALL: &[&str] = &[
     "modelbuilder",
     "python",
     "history",
+    "calendar",
+    "time_slider",
+    "time_off",
+    "time_first",
+    "time_last",
+    "time_prev",
+    "time_next",
+    "time_pause",
     "environments",
     "settings",
     "buffer",
     "clip",
     "erase",
+    "intersect",
+    "identity",
+    "union",
+    "symDiff",
+    "updatePolygons",
+    "split",
+    "near",
     "dissolve",
     "hull",
     "centroid",
     "simplify",
     "stats",
     "chart",
+    "colorbar",
+    "layout_profile",
     "count",
     "calc_geom",
     "table",
@@ -1003,24 +1524,30 @@ pub const ALL: &[&str] = &[
     "catalog",
     "symbology",
     "transparency",
+    "drop_shadow",
+    "outer_glow",
     "scale_range",
     "save",
     "save_as",
     "new",
     "undo",
     "redo",
+    "reload",
+    "restore_fill",
     "delete",
     "create",
     "edit",
     "point_tool",
     "line_tool",
     "polygon_tool",
+    "vertices",
     "dark",
     "graticule",
     "search",
     "command",
     "pane",
     "pane_right",
+    "detach",
     "unique",
     "graduated",
     "proportional",
@@ -1036,11 +1563,15 @@ pub const ALL: &[&str] = &[
     "run",
     "up",
     "down",
+    "replace",
+    "replace_all",
     "logo",
     "point_layer",
     "line_layer",
     "polygon_layer",
+    "extrusion_base",
     "globe_view",
+    "planet",
     "raster_layer",
     "stretch",
     "rgb",

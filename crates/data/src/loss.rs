@@ -1,0 +1,1093 @@
+//! Shared classification for data-loss notices, independent of their wording.
+//!
+//! A code's identifier is public: scripts match on it (`rustgis-cli run --strict --allow`), so it
+//! is never translated, renamed or reused. The guide has an entry for each code ([`GUIDE`]), checked by
+//! `the_guide_lists_every_code`.
+
+/// What happened to the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LossKind {
+    Dropped,
+    Changed,
+    Approximated,
+    Assumed,
+}
+
+impl LossKind {
+    /// Every kind, in the order the guide lists them.
+    pub const ALL: [LossKind; 4] = [Self::Dropped, Self::Changed, Self::Approximated, Self::Assumed];
+
+    /// A language-independent name for this kind of loss.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Dropped => "dropped",
+            Self::Changed => "changed",
+            Self::Approximated => "approximated",
+            Self::Assumed => "assumed",
+        }
+    }
+
+    /// The kind this identifier names.
+    pub fn from_id(id: &str) -> Option<LossKind> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+}
+
+/// Declares the codes once, so the list of every code can't miss one.
+macro_rules! loss_codes {
+    ($($code:ident => ($id:literal, $kind:ident, $meaning:literal, $action:literal $(,)?),)*) => {
+        /// The specific cause of a loss. Add causes here so producers use the same code for the
+        /// same loss.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum LossCode {
+            $($code,)*
+        }
+
+        impl LossCode {
+            /// Every code, in the order they are declared.
+            pub const ALL: &'static [LossCode] = &[$(Self::$code,)*];
+
+            /// The registry entry that supplies the untranslated identifier and remediation.
+            pub const fn spec(self) -> LossSpec {
+                match self {
+                    $(Self::$code => LossSpec { id: $id, kind: LossKind::$kind, meaning: $meaning, action: $action },)*
+                }
+            }
+        }
+    };
+}
+
+loss_codes! {
+    DroppedLegend => (
+        "dropped.legend",
+        Dropped,
+        "A map service offered legend pictures that RustGIS does not show, so they were left out. These are pictures with addresses that fail RustGIS's checks, are in another format, or past the limit on legends per layer.",
+        "Use a service with short HTTP or HTTPS addresses for its legend pictures.",
+    ),
+    DroppedRing => (
+        "dropped.ring",
+        Dropped,
+        "A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.",
+        "Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.",
+    ),
+    DroppedExtraAttributes => (
+        "dropped.extra-attributes",
+        Dropped,
+        "A row had more attribute values than the layer has fields, and the extra values were not kept.",
+        "Add fields for the extra attribute values or remove those values from the input."
+    ),
+    DroppedTime => (
+        "dropped.time",
+        Dropped,
+        "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
+        "Write to a date-time field to keep the time of day.",
+    ),
+    DroppedViewExtent => (
+        "dropped.view-extent",
+        Dropped,
+        "An exported frame shows only the middle of the map view, because fitting the whole view into it would zoom the map out past its farthest zoom.",
+        "Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080).",
+    ),
+    DroppedColumn => (
+        "dropped.column",
+        Dropped,
+        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.",
+        "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them."
+    ),
+    DroppedShapeMeasure => (
+        "dropped.shape-measure",
+        Dropped,
+        "A File Geodatabase's area or length field (such as Shape_Area or Shape_Length) was left out. The geodatabase keeps these fields for each shape as stored, and RustGIS doesn't keep them in step, so after a clip or an edit they would describe the old shape.",
+        "Use Calculate Geometry to add areas and lengths for the shapes as they are."
+    ),
+    DroppedCopyright => (
+        "dropped.copyright",
+        Dropped,
+        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
+        "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
+    ),
+    DroppedGeoreference => (
+        "dropped.georeference",
+        Dropped,
+        "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
+        "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
+    ),
+    DroppedTileBandMetadata => (
+        "dropped.tile-band-metadata",
+        Dropped,
+        "A GeoTIFF drawn as a tile layer leaves out its band names, class names, wavelengths or RGB colour interpretations.",
+        "Add the GeoTIFF with a bounding box to read a window with its band metadata."
+    ),
+    DroppedValue => (
+        "dropped.value",
+        Dropped,
+        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
+        "Correct the value in the source, or, on export, use a destination field that can hold it.",
+    ),
+    DroppedScale => (
+        "dropped.scale",
+        Dropped,
+        "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
+        "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
+    ),
+    DroppedRecoveryCommands => (
+        "dropped.recovery-commands",
+        Dropped,
+        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
+        "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
+    ),
+    DroppedSourceDetails => (
+        "dropped.source-details",
+        Dropped,
+        "Unsupported details of a saved data source were left out when this session replaced its configuration.",
+        "Review the saved data source and re-enter its details in a version of RustGIS that supports them.",
+    ),
+    DroppedCells => (
+        "dropped.cells",
+        Dropped,
+        "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
+    ),
+    DroppedOutsideInput => (
+        "dropped.outside-input",
+        Dropped,
+        "Cells of a raster were left without a value in a result because they lie outside another raster the result combines them with, so there was nothing to combine them with there.",
+        "Use a second raster that covers the first one, or clip the first raster to the area both cover before running the command, so the empty cells are not mistaken for a result of no change."
+    ),
+    DroppedCalculationResult => (
+        "dropped.calculation-result",
+        Dropped,
+        "A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
+        "Check the rows the notice names (or its expression, for a calculated field)."
+    ),
+    DroppedZm => (
+        "dropped.zm",
+        Dropped,
+        "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
+        "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+    ),
+    DroppedUnreadableZ => (
+        "dropped.unreadable-z",
+        Dropped,
+        "A supplied height on an entity could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates. An unreadable block or INSERT placement height is not replaced: the import stops and names the block.",
+        "Correct the unreadable height in the source drawing, or remove it if zero is intended."
+    ),
+    DroppedCrsName => (
+        "dropped.crs-name",
+        Dropped,
+        "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
+        "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
+    ),
+    ChangedStaleSidecar => (
+        "changed.stale-sidecar",
+        Changed,
+        "A companion file was left behind and may no longer match the data written.",
+        "Remove the named companion file before using the data in another program."
+    ),
+    DroppedShapefileCompanion => (
+        "dropped.shapefile-companion",
+        Dropped,
+        "A Shapefile had several spellings of a companion file and was read with just one of them.",
+        "Keep only the intended companion file beside the Shapefile before reading it again."
+    ),
+    DroppedArchivedSidecar => (
+        "dropped.archived-sidecar",
+        Dropped,
+        "A file beside a GeoTIFF in a zip archive was not kept with the layer: its .aux.xml settings apply to this session only, or its world file or external overviews were not read.",
+        "Unzip the archive and add the GeoTIFF by itself, with its .aux.xml or world file beside it (external .ovr overviews aren't read for any GeoTIFF)."
+    ),
+    DroppedEpoch => (
+        "dropped.epoch",
+        Dropped,
+        "The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.",
+        "Keep the source file where the epoch matters, or convert the coordinates to a system that does not move with the ground before adding them."
+    ),
+    DroppedFeature => (
+        "dropped.feature",
+        Dropped,
+        "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
+        "Correct those features in the source, or read the source in the way the notice suggests."
+    ),
+    DroppedGeometry => (
+        "dropped.geometry",
+        Dropped,
+        "A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.",
+        "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
+    ),
+    DroppedMask => (
+        "dropped.mask",
+        Dropped,
+        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedTransparencyMask => (
+        "dropped.transparency-mask",
+        Dropped,
+        "A TIFF's internal transparency mask was left out, so masked pixels show their stored values.",
+        "Read the TIFF whole if it fits, or make a smaller copy that retains its transparency mask."
+    ),
+    DroppedPhotoPosition => (
+        "dropped.photo-position",
+        Dropped,
+        "A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.",
+        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.",
+    ),
+    DroppedOverLimit => (
+        "dropped.over-limit",
+        Dropped,
+        "RustGIS included only part of the data because it is past a size limit.",
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+    ),
+    DroppedGlyph => (
+        "dropped.glyph",
+        Dropped,
+        "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
+        "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
+    ),
+    DroppedEffect => (
+        "dropped.effect",
+        Dropped,
+        "A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's offset moved it mostly outside the layer's legend rows.",
+        "Export a smaller map or page, or draw a smaller view, which may leave memory for it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded layer. In a legend, a taller legend patch or a smaller shadow offset may show it.",
+    ),
+    DroppedLegendSwatch => (
+        "dropped.legend-swatch",
+        Dropped,
+        "A layer's legend swatch was left out because there wasn't memory for its picture.",
+        "Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.",
+    ),
+    DroppedOffPage => (
+        "dropped.off-page",
+        Dropped,
+        "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
+        "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
+    DroppedAnchored => (
+        "dropped.anchored",
+        Dropped,
+        "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
+        "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
+    ),
+    DroppedAnchorUnlinked => (
+        "dropped.anchor-unlinked",
+        Dropped,
+        "A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.",
+        "Anchor the element to another map frame, or move it to where it should be.",
+    ),
+    DroppedChartShape => (
+        "dropped.chart-shape",
+        Dropped,
+        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
+        "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedCurve => (
+        "dropped.curve",
+        Dropped,
+        "A curves file held curves a raster layer's tone curve has no channel for, or more than one curve for the same channel, and those were not read: curves past the fourth in a file that lists them in order (often a CMYK or Lab file's), in a slot past blue in a version 1 file whose header is a bitmap of channels, or in a slot past blue of its Crv extension, when they change tones; and a curve its Crv extension replaces with another for the same channel. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, a bitmap header's go to the channels its bits name, and an extension's to the channels it names.",
+        "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
+    ),
+    DroppedClassStyle => (
+        "dropped.class-style",
+        Dropped,
+        "Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band), another colour ramp replaced the colours, or another Symbology type or a band combination replaced Classify.",
+        "Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).",
+    ),
+    DroppedReference => (
+        "dropped.reference",
+        Dropped,
+        "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
+        "Correct the file so it holds the item referred to, or add what was left out again.",
+    ),
+    DroppedSymbolLayers => (
+        "dropped.symbol-layers",
+        Dropped,
+        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another).",
+        "Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it; for outlines, keep one per fill symbol, or draw the others as a line layer of the polygons' outlines.",
+    ),
+    DroppedStyleEffect => (
+        "dropped.style-effect",
+        Dropped,
+        "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
+        "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
+    ),
+    DroppedArrowLine => (
+        "dropped.arrow-line",
+        Dropped,
+        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined settings of an arrow line (its colours, widths, heads, offset and kinds), of its fill symbol, or of a line symbol holding an arrow line.",
+        "Set the arrow's colours and outline width in the source style without data-defined overrides and give it a fill symbol, or set the layer's arrow in RustGIS (its Symbology).",
+    ),
+    DroppedPresetSetting => (
+        "dropped.preset-setting",
+        Dropped,
+        "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
+        "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
+    ),
+    DroppedLegendSetting => (
+        "dropped.legend-setting",
+        Dropped,
+        "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
+        "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
+    ),
+    DroppedLabelMove => (
+        "dropped.label-move",
+        Dropped,
+        "A layer's saved label moves were dropped because the label class they belong to isn't in the labels put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the placement puts them.",
+        "Move the labels again, or put on labels that have a class of the same name as the one the moves belong to.",
+    ),
+    DroppedCalloutLine => (
+        "dropped.callout-line",
+        Dropped,
+        "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line.",
+        "Convert the layer again in a coordinate system that can give longitude and latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.",
+    ),
+    DroppedHiddenFill => (
+        "dropped.hidden-fill",
+        Dropped,
+        "Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.",
+        "Undo the change, then Restore Fill on the layer before making it again.",
+    ),
+    DroppedPicture => (
+        "dropped.picture",
+        Dropped,
+        "A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.",
+        "Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.",
+    ),
+    DroppedNorthSvg => (
+        "dropped.north-svg",
+        Dropped,
+        "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
+        "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.",
+    ),
+    DroppedColorTable => (
+        "dropped.color-table",
+        Dropped,
+        "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
+        "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
+    ),
+    ChangedRepaired => (
+        "changed.repaired",
+        Changed,
+        "A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.",
+        "Check what the notice names, and correct it in the file or set it again.",
+    ),
+    ChangedCsvGuard => (
+        "changed.csv-guard",
+        Changed,
+        "CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.",
+        "Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix."
+    ),
+    ChangedTruncated => (
+        "changed.truncated",
+        Changed,
+        "A number lost its fractional part because the field holds whole numbers.",
+        "Use a decimal field to keep the fractional part.",
+    ),
+    ChangedFieldName => (
+        "changed.field-name",
+        Changed,
+        "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
+        "Use distinct names for GeoJSON. For a GeoPackage or Shapefile, use names that are unique ignoring case. A Shapefile also limits names to 10 bytes. For CSV, use names that do not need spreadsheet protection."
+    ),
+    ChangedCut => (
+        "changed.cut",
+        Changed,
+        "Text, or a list a file gave, was cut short to fit a format or a limit.",
+        "Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+    ),
+    ChangedBody => (
+        "changed.body",
+        Changed,
+        "Longitude and latitude on a body other than the Earth were written as Earth coordinates, because the format cannot say which body they are on.",
+        "Export in the layer's own coordinate system, which keeps its body.",
+    ),
+    ChangedEncoding => (
+        "changed.encoding",
+        Changed,
+        "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
+    ),
+    ChangedRounded => (
+        "changed.rounded",
+        Changed,
+        "A number or time was rounded to what the format or the field holds.",
+        "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedGridStep => (
+        "changed.grid-step",
+        Changed,
+        "A map frame's graticule or measured grid was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a graticule's step across of its own), or 100 lines each way for a measured grid.",
+        "Give the grid a larger step, or draw it over a smaller frame, to keep the step asked.",
+    ),
+    ChangedFrameShape => (
+        "changed.frame-shape",
+        Changed,
+        "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
+        "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.",
+    ),
+    ApproximatedFrameShape => (
+        "approximated.frame-shape",
+        Approximated,
+        "A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.",
+        "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.",
+    ),
+    ChangedGridTypeStep => (
+        "changed.grid-type-step",
+        Changed,
+        "A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.",
+        "Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.",
+    ),
+    ChangedOverlayGrid => (
+        "changed.overlay-grid",
+        Changed,
+        "Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.",
+        "Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool."
+    ),
+    ChangedPosition => (
+        "changed.position",
+        Changed,
+        "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
+        "Export in a coordinate system that holds the positions, such as WGS 84."
+    ),
+    ChangedLabelField => (
+        "changed.label-field",
+        Changed,
+        "A label class of a saved style applied to a layer named a field the layer doesn't have, so it labels another of the layer's fields: the Default class keeps the layer's own label field, and another class takes the Default class's field (or the first field that looks like a name).",
+        "Add the field the style names to the layer, or set the label class's field or text in the layer's labels.",
+    ),
+    ApproximatedNorthSvg => (
+        "approximated.north-svg",
+        Approximated,
+        "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
+        "Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.",
+    ),
+    ApproximatedTextHatch => (
+        "approximated.text-hatch",
+        Approximated,
+        "Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.",
+        "Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.",
+    ),
+    ApproximatedLabelRepel => (
+        "approximated.label-repel",
+        Approximated,
+        "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows.",
+        "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.",
+    ),
+    ApproximatedDatum => (
+        "approximated.datum",
+        Approximated,
+        "A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.",
+        "On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system."
+    ),
+    ApproximatedTransformation => (
+        "approximated.transformation",
+        Approximated,
+        "A more accurate datum transformation, usually a grid shift, wasn't available or wasn't applied, so a less accurate one, or none, was used; places may be off by up to the difference.",
+        "For a datum's grid, turn on Settings › Datum Grids › Download Datum Grids, or put the grid in the `datum-grids` folder in RustGIS's app data on a computer. A grid the file's own definition names isn't applied: give the layer its EPSG code, or a definition with a shift RustGIS applies."
+    ),
+    ApproximatedCurve => (
+        "approximated.curve",
+        Approximated,
+        "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
+        "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
+    ),
+    ApproximatedMultipatch => (
+        "approximated.multipatch",
+        Approximated,
+        "A multipatch was drawn flat instead of as its 3D faces: as its footprint, with its lowest and highest Z in fields, or as the outline of its points where its faces could not be merged or none of them was seen from above.",
+        "Keep the source file where the 3D faces matter: RustGIS draws a multipatch as its footprint or the outline of its points."
+    ),
+    ApproximatedOverview => (
+        "approximated.overview",
+        Approximated,
+        "A raster's overview values were used instead of full-resolution samples.",
+        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+    ),
+    ApproximatedFeatureSample => (
+        "approximated.feature-sample",
+        Approximated,
+        "The map drew a sample of the features in view.",
+        "Zoom in to see all features.",
+    ),
+    ApproximatedGrouping => (
+        "approximated.grouping",
+        Approximated,
+        "Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.",
+        "Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped."
+    ),
+    ApproximatedLevels => (
+        "approximated.levels",
+        Approximated,
+        "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, a symbol's polygon outlines at different levels drawn as its last one, at its level, the ones under it left out, outlines at different levels among a renderer's classes drawn at one, a lone marker drawn at level 0, a saved fill or outline level that isn't a whole number from 0 to 255 read as the nearest one, or as none: a fill at its place in the stack, an outline with its feature's top fill), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.",
+        "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines."
+    ),
+    ApproximatedStyleEffect => (
+        "approximated.style-effect",
+        Approximated,
+        "Draw effects of an imported style were drawn otherwise than QGIS draws them: a symbol layer's shadow or glow under the whole layer, different ones in a layer's symbols as the first, one drawn over its symbols under them, one drawn without its symbols (no Source effect) with them, a ramp-coloured glow in its first colour, a blending mode other than normal (a shadow's default multiply too) as RustGIS blends, an offset, spread, blur or opacity past what RustGIS draws at its nearest, one in map units at a fixed scale or in a unit RustGIS doesn't know as millimetres, or a setting that doesn't read at QGIS's default.",
+        "Check the layer's Shadow and Glow in RustGIS (its Effects) and adjust them where the drawing matters.",
+    ),
+    ApproximatedArrowLine => (
+        "approximated.arrow-line",
+        Approximated,
+        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline, and an annotation's or a print layout line's symbol with an arrow line as one line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it, and in an annotation without dashes either.",
+        "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
+    ),
+    ApproximatedResolution => (
+        "approximated.resolution",
+        Approximated,
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
+    ),
+    ApproximatedTerrainTiles => (
+        "approximated.terrain-tiles",
+        Approximated,
+        "A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.",
+        "Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again."
+    ),
+    ApproximatedNoDataGap => (
+        "approximated.nodata-gap",
+        Approximated,
+        "A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.",
+        "Fill the no-data cells of the elevation model (Fill Depressions, or Fill No Data) before measuring, or check the rows the notice counts."
+    ),
+    ApproximatedSightLine => (
+        "approximated.sight-line",
+        Approximated,
+        "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
+        "For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
+    ),
+    ApproximatedLineOverlap => (
+        "approximated.line-overlap",
+        Approximated,
+        "Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.",
+        "Project the layer to a coordinate system whose coordinates are of ordinary size (between 1e-100 and 1e100, and not closer together than 1e-100) before dissolving."
+    ),
+    ApproximatedCellScale => (
+        "approximated.cell-scale",
+        Approximated,
+        "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
+        "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
+    ),
+    ApproximatedResampled => (
+        "approximated.resampled",
+        Approximated,
+        "A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.",
+        "Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled."
+    ),
+    ApproximatedStagingScale => (
+        "approximated.staging-scale",
+        Approximated,
+        "A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
+        "Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`)."
+    ),
+    ApproximatedOverlayShare => (
+        "approximated.overlay-share",
+        Approximated,
+        "An overlay tool took a feature's share of a zone from the map plane where the ground differs: a feature that crosses the antimeridian without being split there was taken the long way round, as the map draws it, and for a polygon with an edge beyond 85.05 degrees running east or west, or one so narrow next to its zones that the overlay's rounding can move its area by more than 1%, its share and its area on the ground can disagree.",
+        "Split features at the antimeridian, and keep polygons' edges beyond 85.05 degrees along meridians, before running the tool; for a very narrow polygon, check its result against Calculate Geometry (`edit.calculateGeometry`) on the clipped parts."
+    ),
+    DroppedPdfAppearance => (
+        "dropped.pdf-appearance",
+        Dropped,
+        "The PDF renderer could not draw some content, a mask or an annotation, so it was left blank or left out.",
+        "Check the affected page against the original PDF."
+    ),
+    DroppedPlacement => (
+        "dropped.placement",
+        Dropped,
+        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
+        "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
+    ),
+    DroppedElement => (
+        "dropped.element",
+        Dropped,
+        "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
+        "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
+    ),
+    ApproximatedPdfFont => (
+        "approximated.pdf-font",
+        Approximated,
+        "PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.",
+        "Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it."
+    ),
+    ApproximatedStyle => (
+        "approximated.style",
+        Approximated,
+        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
+        "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
+    ),
+    ApproximatedServiceStyle => (
+        "approximated.service-style",
+        Approximated,
+        "A map or feature service layer's own symbology was drawn otherwise than the service draws it, or left out in part or in whole, such as a symbol size or line width past RustGIS's largest drawn at it, hatched fills or dashed outlines drawn solid, a marker's angle or offset left out, a picture marker drawn as a circle, or a description that couldn't be read, so the layer has RustGIS's single symbol.",
+        "Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise."
+    ),
+    AssumedNullMarker => (
+        "assumed.null-marker",
+        Assumed,
+        "A value written as the text <Null>, which some programs write for a missing value, was read as empty (null).",
+        "Write the value another way if the text Null is meant as text, not as an empty value."
+    ),
+    AssumedCrs => (
+        "assumed.crs",
+        Assumed,
+        "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
+        "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedBandColours => (
+        "assumed.band-colours",
+        Assumed,
+        "RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.",
+        "Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command."
+    ),
+    AssumedEncoding => (
+        "assumed.encoding",
+        Assumed,
+        "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
+    ),
+    AssumedExtrusionDirection => (
+        "assumed.extrusion-direction",
+        Assumed,
+        "A DXF entity was placed using a fallback extrusion direction because the supplied Z component (group 230) could not be read.",
+        "Correct the extrusion direction in the source drawing and import it again."
+    ),
+    AssumedNoQuery => (
+        "assumed.no-query",
+        Assumed,
+        "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
+        "Fix or clear the layer's definition query (Data › Definition Query)."
+    ),
+    AssumedTimeZone => (
+        "assumed.time-zone",
+        Assumed,
+        "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
+        "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
+    ),
+}
+
+/// The guide's page of loss codes, which has an entry for each, anchored by its identifier.
+pub const GUIDE: &str = "https://rustgis.app/user-guide/loss-codes/";
+
+impl LossCode {
+    /// The address of this code's entry in the guide: what it means, where it is said and what to
+    /// do about it.
+    pub fn doc_url(self) -> String {
+        format!("{GUIDE}#{}", self.spec().id)
+    }
+
+    /// The code this identifier names.
+    pub fn from_id(id: &str) -> Option<LossCode> {
+        Self::ALL.iter().copied().find(|code| code.spec().id == id)
+    }
+}
+
+/// A code's identifier, effect on the data, and what the user can do about it.
+pub struct LossSpec {
+    pub id: &'static str,
+    pub kind: LossKind,
+    /// What happened to the data, said the same way wherever the code comes from: the app shows it
+    /// beside a notice, offline, and the guide's entry opens with it.
+    pub meaning: &'static str,
+    pub action: &'static str,
+}
+
+/// A message produced at the point a reader or tool detects a loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LossMessage {
+    pub code: LossCode,
+    pub text: String,
+}
+
+/// Something a reader, writer or tool says, and the loss it reports, if any: the code travels
+/// with the text wherever the text goes, to the notice that says it.
+///
+/// It has no `Display` and turns into no `String`, so a code isn't dropped by formatting the note
+/// or passing it on as text: [`Note::prefixed`] and [`Note::map_text`] keep it. The words alone
+/// ([`Note::text`], [`Note::as_str`], [`Notes::texts`]) are for sinks that show or store text
+/// only, such as a manifest or a refusal's message; a note read through them loses its code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Note {
+    pub text: String,
+    pub loss: Option<LossCode>,
+    /// What the note counts, for code that groups or adds up notes: it reads this, never the
+    /// words, which may be reworded or translated. Boxed, so a note without one stays small.
+    pub tally: Option<Box<Tally>>,
+}
+
+impl Note {
+    /// A note that reports a loss.
+    pub fn loss(code: LossCode, text: impl Into<String>) -> Self {
+        Self { text: text.into(), loss: Some(code), tally: None }
+    }
+
+    /// A note that reports no loss.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), loss: None, tally: None }
+    }
+
+    /// A note that says `tally` in its own words ([`Tally::text`]), with the loss it reports, if any.
+    pub fn tallied(loss: Option<LossCode>, tally: Tally) -> Self {
+        Self { text: tally.text(), loss, tally: Some(Box::new(tally)) }
+    }
+
+    /// The same note, counting `tally`.
+    pub fn with_tally(self, tally: Tally) -> Self {
+        Self { tally: Some(Box::new(tally)), ..self }
+    }
+
+    /// The same note, its text after `prefix: ` (the layer or file it is about).
+    pub fn prefixed(self, prefix: &str) -> Self {
+        Self { text: format!("{prefix}: {}", self.text), ..self }
+    }
+
+    /// The same note, its text changed by `f` (a qualifier added).
+    pub fn map_text(self, f: impl FnOnce(String) -> String) -> Self {
+        Self { text: f(self.text), ..self }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.text.contains(pattern)
+    }
+
+    pub fn starts_with(&self, pattern: &str) -> bool {
+        self.text.starts_with(pattern)
+    }
+
+    pub fn ends_with(&self, pattern: &str) -> bool {
+        self.text.ends_with(pattern)
+    }
+}
+
+/// A name read from a file (a layer's, a table's) as a notice shows it: its control characters
+/// (C0, DEL and C1), which could drive a terminal, written as `\u{..}` escapes; every other
+/// character as it is.
+pub fn shown(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+}
+
+impl From<String> for Note {
+    fn from(text: String) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&str> for Note {
+    fn from(text: &str) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&String> for Note {
+    fn from(text: &String) -> Self {
+        Self::plain(text.as_str())
+    }
+}
+
+impl From<LossMessage> for Note {
+    fn from(loss: LossMessage) -> Self {
+        Self::loss(loss.code, loss.text)
+    }
+}
+
+/// A plain note equals its words; a note that reports a loss equals no plain text.
+impl PartialEq<str> for Note {
+    fn eq(&self, other: &str) -> bool {
+        self.loss.is_none() && self.text == other
+    }
+}
+
+impl PartialEq<&str> for Note {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl PartialEq<String> for Note {
+    fn eq(&self, other: &String) -> bool {
+        self == other.as_str()
+    }
+}
+
+/// Who found what a [`Tally`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Finder {
+    /// GDAL's conversion of a file RustGIS doesn't read itself.
+    Gdal,
+    /// DuckDB's conversion of a table.
+    Duckdb,
+    /// RustGIS's own check.
+    Rustgis,
+}
+
+impl Finder {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Gdal => "GDAL: ",
+            Self::Duckdb => "DuckDB: ",
+            Self::Rustgis => "",
+        }
+    }
+}
+
+/// What a [`Tally`] counts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Counted {
+    /// Features or rows of another geometry type than the layer's, left out.
+    OtherGeometryType,
+    /// Rows without a geometry, left out.
+    RowsWithoutGeometry,
+    /// Features whose Z or M values were dropped.
+    ZmDropped,
+    /// Rows that couldn't be read while checking a replacement.
+    UnreadableRows,
+    /// A layer with no declared coordinate system, left unprojected: its count is 1.
+    NoDeclaredCrs,
+    /// Integer overflow warnings, whatever value overflowed.
+    IntegerOverflow,
+    /// Times a converting program gave this warning, in its own words.
+    Warning(String),
+}
+
+/// What a note counts, how many and who found it: what notes from several layers are grouped and
+/// added up by, so that rewording a note changes no decision or total.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tally {
+    pub by: Finder,
+    pub counted: Counted,
+    /// How many, or `None` where the number isn't known.
+    pub count: Option<u64>,
+}
+
+impl Tally {
+    pub fn new(by: Finder, counted: Counted, count: Option<u64>) -> Self {
+        Self { by, counted, count }
+    }
+
+    /// What this count says, naming no layer, so that it also says a total over several.
+    pub fn text(&self) -> String {
+        let n = self.count.map_or_else(|| "an unknown number of".to_string(), |n| n.to_string());
+        let what = match (&self.counted, self.by) {
+            (Counted::OtherGeometryType, Finder::Duckdb) => match self.count {
+                Some(_) => format!("{n} rows of another geometry type were left out"),
+                None => format!("{n} rows of another geometry type may have been left out"),
+            },
+            (Counted::OtherGeometryType, _) => match self.count {
+                Some(_) => format!("{n} features of another geometry type were left out"),
+                None => format!("{n} features of another geometry type may have been left out"),
+            },
+            (Counted::RowsWithoutGeometry, _) => match self.count {
+                Some(_) => format!("{n} rows without a geometry were left out"),
+                None => format!("{n} rows without a geometry may have been left out"),
+            },
+            (Counted::ZmDropped, Finder::Gdal) => match self.count {
+                Some(_) => format!("{n} source feature(s) had Z or M coordinates; conversion keeps only XY coordinates"),
+                None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
+            },
+            (Counted::ZmDropped, _) => crate::zm_note(self.count),
+            (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
+            // Said of each layer that has none, so with no count.
+            (Counted::NoDeclaredCrs, _) => "no declared coordinate system; the coordinates were left unprojected".to_string(),
+            (Counted::IntegerOverflow, _) => format!("{n} integer overflow warning(s)"),
+            (Counted::Warning(line), _) => format!("{line} ({n} occurrence(s))"),
+        };
+        format!("{}{what}", self.by.prefix())
+    }
+}
+
+/// What a reader, a source or a write says, in order: plain text pushed onto it stays plain, and
+/// a [`Note::loss`] keeps its code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notes(Vec<Note>);
+
+impl Notes {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn push(&mut self, note: impl Into<Note>) {
+        self.0.push(note.into());
+    }
+
+    pub fn insert(&mut self, at: usize, note: impl Into<Note>) {
+        self.0.insert(at, note.into());
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&Note) -> bool) {
+        self.0.retain(keep);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    pub fn drain(&mut self, range: impl std::ops::RangeBounds<usize>) -> std::vec::Drain<'_, Note> {
+        self.0.drain(range)
+    }
+
+    pub fn dedup(&mut self) {
+        self.0.dedup();
+    }
+
+    pub fn pop(&mut self) -> Option<Note> {
+        self.0.pop()
+    }
+
+    /// Their words alone, without their codes: for a sink that shows or stores text only.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(Note::as_str)
+    }
+
+    /// Whether one of them has the text `text`, whatever its code: a match by wording alone,
+    /// where `==` with a string matches a plain note only.
+    pub fn says(&self, text: &str) -> bool {
+        self.0.iter().any(|n| n.text == text)
+    }
+
+    /// Each, its text after `prefix: `.
+    pub fn prefixed(self, prefix: &str) -> Self {
+        Self(self.0.into_iter().map(|n| n.prefixed(prefix)).collect())
+    }
+
+    pub fn into_vec(self) -> Vec<Note> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Notes {
+    type Target = [Note];
+    fn deref(&self) -> &[Note] {
+        &self.0
+    }
+}
+
+impl<N: Into<Note>> Extend<N> for Notes {
+    fn extend<I: IntoIterator<Item = N>>(&mut self, notes: I) {
+        self.0.extend(notes.into_iter().map(Into::into));
+    }
+}
+
+impl<N: Into<Note>> FromIterator<N> for Notes {
+    fn from_iter<I: IntoIterator<Item = N>>(notes: I) -> Self {
+        Self(notes.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<N: Into<Note>> From<Vec<N>> for Notes {
+    fn from(notes: Vec<N>) -> Self {
+        notes.into_iter().collect()
+    }
+}
+
+impl IntoIterator for Notes {
+    type Item = Note;
+    type IntoIter = std::vec::IntoIter<Note>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Notes {
+    type Item = &'a Note;
+    type IntoIter = std::slice::Iter<'a, Note>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<S, const N: usize> PartialEq<[S; N]> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &[S; N]) -> bool {
+        self.0.len() == N && self.0.iter().zip(other).all(|(a, b)| a == b)
+    }
+}
+
+impl<S> PartialEq<&[S]> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &&[S]) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<S> PartialEq<Vec<S>> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &Vec<S>) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other).all(|(a, b)| a == b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain note equals its words and a coded one no plain words; prefixing, rewording,
+    /// collecting and extending keep a code; `says` matches by wording alone.
+    #[test]
+    fn notes_keep_their_codes() {
+        let plain = Note::plain("3 rows left out");
+        let coded = Note::loss(LossCode::DroppedRing, "1 ring left out");
+        assert_eq!(plain, "3 rows left out");
+        assert_ne!(coded, "1 ring left out");
+        assert_eq!(coded.clone().prefixed("a.rss"), Note::loss(LossCode::DroppedRing, "a.rss: 1 ring left out"));
+        assert_eq!(coded.clone().map_text(|t| format!("{t}, in the view")).loss, Some(LossCode::DroppedRing));
+        let mut notes: Notes = ["first"].into_iter().collect();
+        notes.push(coded.clone());
+        notes.extend([plain.clone()]);
+        assert_eq!(notes.iter().map(|n| n.loss).collect::<Vec<_>>(), [None, Some(LossCode::DroppedRing), None]);
+        assert!(notes.says("1 ring left out") && !notes.says("1 ring"));
+        assert_eq!(notes.clone().prefixed("x")[1], Note::loss(LossCode::DroppedRing, "x: 1 ring left out"));
+        assert_ne!(notes, ["first", "1 ring left out", "3 rows left out"]);
+        assert_eq!(Notes::from(vec![String::from("a")]), ["a"]);
+    }
+
+    #[test]
+    fn codes_are_unique_and_named_after_their_kind() {
+        for (i, code) in LossCode::ALL.iter().enumerate() {
+            let spec = code.spec();
+            assert!(spec.id.starts_with(&format!("{}.", spec.kind.id())), "{} is not under {}", spec.id, spec.kind.id());
+            assert!(LossCode::ALL[..i].iter().all(|other| other.spec().id != spec.id), "{} is declared twice", spec.id);
+            assert_eq!(LossCode::from_id(spec.id), Some(*code));
+        }
+        assert_eq!(LossCode::from_id("dropped"), None);
+        assert_eq!(LossKind::from_id("assumed"), Some(LossKind::Assumed));
+        assert_eq!(LossKind::from_id("dropped.ring"), None);
+    }
+
+    #[test]
+    fn the_guide_lists_every_code() {
+        let guide = include_str!("../../../docs/user-guide/loss-codes.md").replace("\r\n", "\n");
+        let headings: Vec<&str> = guide.lines().filter(|l| l.starts_with("### `")).collect();
+        for code in LossCode::ALL {
+            let spec = code.spec();
+            // The anchor each notice links to ([`LossCode::doc_url`]), and what to do under it.
+            let heading = format!("### `{0}` {{ #{0} }}", spec.id);
+            let entry = guide.split(&format!("\n{heading}\n")).nth(1).unwrap_or_default();
+            let entry = entry.split("\n### ").next().unwrap_or_default().split("\n## ").next().unwrap_or_default();
+            assert!(!entry.is_empty(), "docs/user-guide/loss-codes.md should have the entry\n{heading}");
+            let opening = entry.trim_start().split("\n\n").next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(opening.replace('`', ""), spec.meaning, "docs/user-guide/loss-codes.md: `{}` should open with its meaning", spec.id);
+            let action = format!("**What to do:** {}", spec.action);
+            assert!(entry.replace('\n', " ").contains(&action), "docs/user-guide/loss-codes.md: `{}` should say\n{action}", spec.id);
+            assert!(code.doc_url().ends_with(&format!("/user-guide/loss-codes/#{}", spec.id)));
+        }
+        for heading in headings {
+            let id = heading.trim_start_matches("### `").split('`').next().unwrap_or_default();
+            assert!(LossCode::from_id(id).is_some(), "docs/user-guide/loss-codes.md lists `{id}`, which is not a loss code");
+        }
+    }
+}

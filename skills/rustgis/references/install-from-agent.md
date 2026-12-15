@@ -30,10 +30,13 @@ On Windows, use PowerShell:
 Get-Command rustgis-cli, winget -ErrorAction SilentlyContinue
 ```
 
-The documented Windows release assets are x64. Do not invent a native ARM64
-asset. If an existing CLI works, keep it; also check that the desktop app is
-installed. Prefer a package manager already present. Do not install a package
-manager just to avoid a release download, and do not silently elevate privileges.
+The documented Windows release assets are x64 (`windows-x86_64`) and, where a
+release has them, ARM64 (`windows-aarch64`). On ARM64, use the ARM64 asset when
+the release has one (winget installs x64 only). If an existing CLI works, keep
+it unless the user wants a newer version (section 2); also check that the
+desktop app is installed. Prefer a package manager already present. Do not
+install a package manager just to avoid a release download, and do not silently
+elevate privileges.
 
 ## 2. Install the desktop app and CLI
 
@@ -44,16 +47,27 @@ Run the appropriate platform row, not every command:
 | Platform | Agent-runnable commands |
 | --- | --- |
 | Windows x64 | `winget install OpenGeos.RustGIS` |
-| macOS | `brew install --cask opengeos/rustgis/rustgis` then `brew install opengeos/rustgis/rustgis-cli` |
+| macOS | `brew install --cask rustgis` then `brew install opengeos/rustgis/rustgis-cli` |
+| Linux with Homebrew | `brew install --cask rustgis` (the AppImage) then `brew install opengeos/rustgis/rustgis-cli` |
 | Arch Linux with an AUR helper | `yay -S rustgis-bin` |
 | Fedora | `sudo dnf copr enable giswqs/rustgis && sudo dnf install rustgis` |
 
-On Homebrew 5.1 or later, first run `brew trust opengeos/rustgis` once.
-Homebrew's `rustgis-cli` formula also works on Linux but installs **only the
-CLI**, not the desktop app. winget's default is the per-user installer; use
+The `rustgis` cask needs no tap. The `rustgis-cli` formula comes from the
+opengeos/rustgis tap; installing it by that full name trusts just that formula,
+so don't run `brew trust` on the whole tap.
+winget's default is the per-user installer; use
 `--scope machine` only for an authorized all-user MSI installation.
 If elevation needs the user's password, leave that interaction to the user;
 the portable route below does not require system-wide installation.
+
+A package manager can lag behind the releases. **Before** installing, compare
+the version it offers (`winget show`, `brew info`, …) with the
+[latest release](https://github.com/opengeos/RustGIS/releases/latest); if it is
+older, use a checked download below instead, so that two versions aren't
+installed side by side. If an older one is already installed and the user wants
+the new one, ask whether to remove the old one first. If it stays, open the new
+app and register its CLI by their full paths: the Start menu entry, shortcuts
+and PATH can still lead to the old one.
 
 Package managers handle their package integrity checks. For direct downloads,
 verify each downloaded asset against that same release's `SHA256SUMS` before
@@ -169,16 +183,26 @@ Check for an existing app before copying over it. The macOS releases are
 Developer ID signed and notarized. Prefer connecting to the internet and
 retrying if Apple cannot verify an old release; do not routinely strip quarantine.
 
-### Checked release downloads: Windows x64
+### Checked release downloads: Windows x64 and ARM64
 
-Prefer winget when present. Otherwise the portable zip needs no administrator
-rights and includes both the app and CLI. In PowerShell:
+On x64, prefer winget when it offers the latest release
+(`winget show OpenGeos.RustGIS`). On ARM64, winget installs the x64 build (run
+under emulation), so prefer the ARM64 zip below when the release has one. The
+portable zip needs no administrator rights and includes both the app and CLI.
+On ARM64 Windows the script takes the ARM64 zip when the release has one, else
+the x64 one. In PowerShell:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $release = Invoke-RestMethod 'https://api.github.com/repos/opengeos/RustGIS/releases/latest'
 $version = $release.tag_name -replace '^v', ''
-$name = "RustGIS-$version-windows-x86_64-portable.zip"
+$arch = 'x86_64'
+$arm = "RustGIS-$version-windows-aarch64-portable.zip"
+$os = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+if ($os -eq 'Arm64' -and ($release.assets.name -contains $arm)) {
+  $arch = 'aarch64'
+}
+$name = "RustGIS-$version-windows-$arch-portable.zip"
 $asset = $release.assets | Where-Object name -eq $name
 $manifest = $release.assets | Where-Object name -eq 'SHA256SUMS'
 if (!$asset -or !$manifest) { throw 'Release asset or SHA256SUMS is missing' }
@@ -196,7 +220,7 @@ if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $expected) { throw 'Checksum
 $destination = Join-Path $env:LOCALAPPDATA "Programs\RustGIS-portable\$version"
 if (Test-Path $destination) { throw 'Destination exists; inspect it before updating' }
 Expand-Archive $zip -DestinationPath $destination
-$bin = Join-Path $destination "RustGIS-$version-windows-x86_64"
+$bin = Join-Path $destination "RustGIS-$version-windows-$arch"
 $env:Path = "$bin;$env:Path"
 & (Join-Path $bin 'rustgis-cli.exe') commands
 if ($LASTEXITCODE -ne 0) { throw 'RustGIS CLI failed' }
@@ -206,10 +230,11 @@ Start-Process (Join-Path $bin 'rustgis.exe')
 Use `$bin\rustgis-cli.exe` as the MCP command if the client does not inherit the
 updated PATH. For a permanent per-user PATH entry, preserve the existing value
 and avoid duplicates, or let the per-user installer manage it. The alternative
-`RustGIS-<version>-windows-x86_64-setup.exe` installs into
+`RustGIS-<version>-windows-<arch>-setup.exe` installs into
 `%LOCALAPPDATA%\Programs\RustGIS`. Verify its checksum before launching its
 installer. For authorized all-user deployment, the verified MSI uses
-`msiexec /i RustGIS-<version>-windows-x86_64.msi /qn`.
+`msiexec /i RustGIS-<version>-windows-<arch>.msi /qn` (`<arch>` is `x86_64` or
+`aarch64`).
 Do not sideload the unsigned release-page MSIX; use the Microsoft Store for
 that package. Windows installers may show a SmartScreen unknown-publisher
 warning; do not disable security controls to make installation unattended.
@@ -218,7 +243,7 @@ warning; do not disable security controls to make installation unattended.
 
 Use source only when a matching release is unsuitable or the required MCP Relay
 is not present in the installed app/CLI. Use a checkout that includes the
-[documented open-app support](https://rustgis.app/mcp/), with stable Rust 1.90 or
+[documented open-app support](https://rustgis.app/mcp/), with stable Rust 1.95 or
 later. In a user-chosen source directory:
 
 ```sh
@@ -252,13 +277,16 @@ Get-Command rustgis-cli
 rustgis-cli commands
 ```
 
+If an older CLI stays on PATH, run the new one by its full path here instead of
+`rustgis-cli`, and register that path: the bare name would test the old one.
+
 Require successful command discovery and a successful command listing. A GUI
 app alone is not enough, especially on macOS. Restart terminals after installer
 PATH changes; use the resolved full executable path if the agent still cannot
 find it.
 
-MCP uses **stdio**, not an HTTP endpoint. The client launches the following
-command; do not run a second detached server process:
+MCP over **stdio** works for both private and attached sessions. The client
+launches one of the following commands; do not run a detached server process:
 
 ```sh
 rustgis-cli mcp --sample              # a private World Atlas project
@@ -318,15 +346,36 @@ append `--yes` to the registration command. For a private sample, replace
 `"--attach"` with `"--sample"` rather than adding both. Reload the client's
 MCP configuration or start a new session, as that client requires.
 
+### MCP over HTTP, for the open app only
+
+While **Let your Agents Control RustGIS** is ticked, the app also serves MCP at
+`http://127.0.0.1:8768/mcp`; a relay started with the **MCP Relay** command
+alone does not. For Claude Code:
+
+```sh
+rustgis-cli mcp-register --client claude   # registers it as rustgis-live
+```
+
+This passes the app's bearer token to `claude mcp add` as an argument, which
+other users of the computer can see while it runs; on a shared computer, use
+stdio instead.
+
+Without `--client`, `rustgis-cli mcp-register` prints a configuration for other
+clients. **That output contains the token, which lasts across launches**: do
+not run it where the output reaches a transcript or a shared log. Have the user
+run it, or use stdio.
+
 ## 4. Manage the already-open desktop app
 
 1. Launch the installed RustGIS desktop app in the user's graphical session,
    or keep the existing window and project. On Linux use `rustgis`; on macOS
    open RustGIS.app; on Windows use its Start menu entry or `rustgis.exe`.
 2. In RustGIS, open **Command Search (Ctrl+K)** and run **MCP Relay**
-   (`ui.mcpRelay`). If the agent cannot operate the UI, ask the user to perform
-   this one action; an unattached MCP server cannot start the app's listener.
-   Confirm the status bar says `MCP relay listening on 127.0.0.1:8767`.
+   (`ui.mcpRelay`), or tick **Let your Agents Control RustGIS** in the AI
+   Assistant's settings, which also allows file and network access. If the
+   agent cannot operate the UI, ask the user to perform this one action; an
+   unattached MCP server cannot start the app's listener. Confirm the status
+   bar says `MCP relay · n attached` (or `MCP relay · full access · n attached`).
 3. Have the MCP client launch the attached command:
 
    ```sh
@@ -334,9 +383,9 @@ MCP configuration or start a new session, as that client requires.
    rustgis-cli mcp --attach --yes           # also allow file and network access
    ```
 
-   The listener binds `127.0.0.1` only, on port **8767**, and remains active
-   until the desktop app closes. This is local external-agent management,
-   not an internet-facing service or an HTTP bridge. The agent must run on
+   The listener binds `127.0.0.1` only, on port **8767**, and runs until the
+   user stops it (a click on that status bar text) or the app closes. This is local external-agent
+   management, not an internet-facing service. The agent must run on
    the desktop machine. To use another port, start the app command with
    `ui.mcpRelay {"port": 9000}` and connect with
    `rustgis-cli mcp --attach 9000 --yes`.
@@ -345,11 +394,9 @@ MCP configuration or start a new session, as that client requires.
    `search_tools`/`describe_tool`; execute with `run_command`/`run_tool`.
    Inspect `layersAdded`, `notices` and the resulting map before claiming
    success. Each run is one undo step on the actual open project.
-5. Save/export only to the user's intended destination. Opening, replacing,
-   undoing and saving now act on **the user's open project**, not a private
-   agent project. File and network commands **still require `--yes`**;
-   attaching does not bypass the MCP access policy. Plugin management,
-   scripts, tasks, models and the GeoLibre runner remain unavailable.
+5. Save/export only to the user's intended destination: these act on **the
+   user's open project**, not a private agent project. What an attached agent
+   may do is in [SKILL.md](../SKILL.md#access-and-project-boundaries).
 
 If connection fails, check the window is open, the status bar confirms the
 relay, the port matches, and both installed executables support this feature.

@@ -8,14 +8,86 @@
 //! sample are passed over without being fetched.
 
 use super::remote::{self, Remote};
-use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, in_request, stride};
+use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
+use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use flatgeobuf::geozero::{ColumnValue, CoordDimensions, PropertyProcessor, ToWkb};
-use flatgeobuf::{ColumnType, FallibleStreamingIterator, FeatureProperties, FgbReader};
+use flatgeobuf::{ColumnType, FeatureProperties};
 use rustgis_geom::Extent;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod checked;
+
+/// The header's feature count, without scanning date columns or decoding features. GDAL
+/// conversions use it to report features lost before RustGIS reads the converted file; they are
+/// indexed, and an indexed FlatGeobuf always gives its count, so 0 is no features.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn header_feature_count(path: &Path) -> Result<u64> {
+    let reader = open_reader(BufReader::new(std::fs::File::open(path)?))?;
+    Ok(reader.header().features_count())
+}
+
+/// The system a FlatGeobuf header says, read as a GeoPackage row's is ([`super::declared_reproject`]).
+fn header_reproject(header_crs: Option<flatgeobuf::Crs<'_>>, notes: &mut crate::loss::Notes) -> Result<Reproject> {
+    // The header's system is read as a GeoPackage row's is ([`super::declared_reproject`]): by
+    // its EPSG code, or by its WKT when the WKT gives another shift to WGS 84 or there is no
+    // EPSG code (#1855). The code is an EPSG one only when the organization is EPSG (or not
+    // given, which means EPSG); 0 is none.
+    let organization = header_crs.and_then(|c| c.org());
+    let epsg_org = organization.is_none_or(|o| o.eq_ignore_ascii_case("epsg"));
+    let code = header_crs.map(|c| i64::from(c.code())).filter(|c| *c != 0);
+    let declared = super::DeclaredCrs {
+        what: "its coordinate system",
+        organization,
+        code,
+        epsg: code.and_then(|c| u32::try_from(c).ok()).filter(|_| epsg_org),
+        wkt1: super::defined(header_crs.and_then(|c| c.wkt())),
+        wkt2: None,
+    };
+    Ok(match super::declared_reproject(declared, notes) {
+        Some(reproject) => reproject?,
+        // Nothing to read it by: longitude/latitude, said when another organization's code
+        // names the system, or a negative code, which can't be an EPSG one.
+        None => {
+            if !epsg_org && let Some(org) = organization {
+                notes.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::AssumedCrs,
+                    format!("its coordinate system is defined by {org}, not EPSG; read as longitude/latitude"),
+                ));
+            } else if let Some(code) = code {
+                notes.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::AssumedCrs,
+                    format!("its coordinate system's code {code} isn't an EPSG code; read as longitude/latitude"),
+                ));
+            }
+            Reproject::from_crs(Crs::LonLat, notes)
+        }
+    })
+}
+
+/// The system RustGIS reads a FlatGeobuf in, from its header alone (no feature is read): the
+/// outer error when the header can't be read, the inner one when the system it says is refused
+/// (another body's that can't be placed).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn header_coord_crs(path: &Path) -> Result<Result<Crs>> {
+    let reader = open_reader(BufReader::new(std::fs::File::open(path)?))?;
+    Ok(header_reproject(reader.header().crs(), &mut crate::loss::Notes::new()).map(|r| r.crs()))
+}
+
+/// Whether a FlatGeobuf's header says WGS 84 longitude/latitude or no system: EPSG:4326 (or no
+/// organization with 4326), OGC CRS84, or a definition read as longitude/latitude.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn header_says_wgs84(path: &Path) -> bool {
+    let Ok(reader) = std::fs::File::open(path).map_err(DataError::from).and_then(|f| open_reader(BufReader::new(f))) else { return false };
+    let Some(crs) = reader.header().crs() else { return true };
+    let org = crs.org().unwrap_or("EPSG");
+    // WGS 84 3D (EPSG:4979) holds the same longitude/latitude, with heights.
+    (org.eq_ignore_ascii_case("epsg") && matches!(crs.code(), 4326 | 4979))
+        || (org.eq_ignore_ascii_case("ogc") && crs.code_string().is_some_and(|c| c.eq_ignore_ascii_case("CRS84")))
+        || crs.wkt().is_some_and(|w| crate::raster::wkt::read_wkt(w).is_ok_and(|(c, _)| c == Crs::LonLat))
+}
 
 /// A file or an upload, read and seeked.
 trait ReadSeek: Read + Seek {}
@@ -23,10 +95,23 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 #[derive(Clone, Debug)]
 enum Input {
-    Path(PathBuf),
+    /// A file, and for a conversion its original's fingerprints as they were when it was
+    /// opened ([`crate::provenance::snapshot`]).
+    Path(PathBuf, Option<Arc<Vec<crate::provenance::Fingerprint>>>),
     Bytes(super::Shared),
     /// A file by its web address.
     Remote(Arc<Remote>),
+}
+
+/// Opens the physical conversion while attributing reads to the original local input, as it was
+/// when the conversion was opened: a later change to the original isn't what this conversion holds.
+fn open_input_file(path: &Path, original: Option<&[crate::provenance::Fingerprint]>) -> std::io::Result<std::fs::File> {
+    if let Some(original) = original {
+        crate::provenance::record(original.iter().cloned());
+        std::fs::File::open(path)
+    } else {
+        crate::provenance::open(path)
+    }
 }
 
 /// A FlatGeobuf file.
@@ -34,16 +119,112 @@ pub struct FgbSource {
     info: SourceInfo,
     input: Input,
     reproject: Reproject,
+    /// The field each of the header's columns is read into, `None` for one left out (binary).
+    slots: Vec<Option<usize>>,
+    /// The type of each of the header's columns, to check a feature's properties against
+    /// ([`properties_fit`]).
+    kinds: Vec<ColumnType>,
+    /// Kept after the input so all readers close before the private workspace is removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    _workspace: Option<Arc<super::gdal::ReloadWorkspace>>,
+    /// The guard it was opened under, checked again at each read ([`crate::open_guard::Kept`]).
+    guard: crate::open_guard::Kept,
+}
+
+/// A header read whose native date schema may still need a complete scan. It cannot read
+/// features until finished, so a frame can schedule that work without publishing a text schema.
+pub struct FgbOpen {
+    source: FgbSource,
+    date_columns: Vec<usize>,
+}
+
+impl FgbOpen {
+    /// Whether completing this local open visits every feature.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn needs_scan(&self) -> bool {
+        !self.date_columns.is_empty() && !matches!(self.source.input, Input::Remote(_))
+    }
+
+    /// Completes the schema, checking cancellation between features of a local date scan.
+    pub fn finish(self) -> Result<FgbSource> {
+        self.finish_for(false)
+    }
+
+    /// Area reads use the declared temporal schema on either transport. A file-wide inference
+    /// pass would make a small remote area depend on data outside the requested box.
+    fn finish_for(self, area: bool) -> Result<FgbSource> {
+        let Self { source: mut src, date_columns } = self;
+        if area {
+            for i in date_columns {
+                if let Some(field) = src.info.fields.get_mut(i) {
+                    field.ty = FieldType::DateTime;
+                }
+            }
+        } else if !date_columns.is_empty() {
+            match &src.input {
+                Input::Remote(_) => src.info.notes.push(format!(
+                    "{} date/time columns are kept as ISO text to read this remote FlatGeobuf by range without scanning every feature",
+                    date_columns.len()
+                )),
+                Input::Path(path, original) => {
+                    src.classify_dates(BufReader::new(open_input_file(path, original.as_deref().map(Vec::as_slice))?), &date_columns)?
+                }
+                Input::Bytes(bytes) => src.classify_dates(Cursor::new(bytes.clone()), &date_columns)?,
+            }
+        }
+        if src.info.geometry_type == GeometryType::None {
+            src.info.geometry_type = src.peek_kind();
+        }
+        Ok(src)
+    }
 }
 
 impl FgbSource {
+    /// Reads a local header without classifying date columns; finish it on a worker when needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_path(path: &Path, name: &str) -> Result<FgbOpen> {
+        Self::prepare(BufReader::new(crate::provenance::open(path)?), Input::Path(path.to_path_buf(), None), name)
+    }
+
+    /// Reads a GDAL conversion's header, retaining its source identity for later worker reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_converted_path(path: &Path, name: &str, original: &Path) -> Result<FgbOpen> {
+        let ((), seen) = crate::provenance::snapshot(|| crate::provenance::path(original));
+        let seen = Arc::new(seen);
+        Self::prepare(BufReader::new(open_input_file(path, Some(&seen))?), Input::Path(path.to_path_buf(), Some(seen)), name)
+    }
+
+    /// Opens a GDAL conversion without treating its cache or workspace file as a user input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_converted_path(
+        path: &Path,
+        name: &str,
+        original: &Path,
+        workspace: Option<Arc<super::gdal::ReloadWorkspace>>,
+    ) -> Result<Self> {
+        let mut source = Self::prepare_converted_path(path, name, original)?.finish()?;
+        source._workspace = workspace;
+        Ok(source)
+    }
+
+    /// The same staged open for bytes retained by a project, without copying them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_shared(bytes: super::Shared, name: &str) -> Result<FgbOpen> {
+        Self::prepare(Cursor::new(bytes.clone()), Input::Bytes(bytes), name)
+    }
+
     pub fn open_path(path: &Path, name: &str) -> Result<Self> {
-        let f = BufReader::new(std::fs::File::open(path)?);
-        Self::new(f, Input::Path(path.to_path_buf()), name)
+        let f = BufReader::new(crate::provenance::open(path)?);
+        Self::new(f, Input::Path(path.to_path_buf(), None), name)
     }
 
     pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Self> {
         Self::open_shared(super::Shared(Arc::new(bytes)), name)
+    }
+
+    pub(super) fn open_area_bytes(bytes: Vec<u8>, name: &str) -> Result<Self> {
+        let bytes = super::Shared(Arc::new(bytes));
+        Self::prepare(Cursor::new(bytes.clone()), Input::Bytes(bytes), name)?.finish_for(true)
     }
 
     /// From bytes shared with the caller, without a copy.
@@ -55,32 +236,50 @@ impl FgbSource {
     /// fetched (run it with [`remote::drive`]); a file without the usual spatial index can't be
     /// read in place ([`remote::READ_WHOLE`]).
     pub fn open_remote(file: Arc<Remote>, name: &str) -> Result<Self> {
-        let src = Self::new(remote::Reader::new(file.clone()), Input::Remote(file), name)?;
+        Self::open_remote_for(file, name, false)
+    }
+
+    pub(super) fn open_remote_for(file: Arc<Remote>, name: &str, area: bool) -> Result<Self> {
+        let src = Self::prepare(remote::Reader::new(file.clone()), Input::Remote(file), name)?.finish_for(area)?;
         if !src.info.indexed {
             return Err(DataError::Unsupported(format!("a FlatGeobuf without a spatial index {}", remote::READ_WHOLE)));
         }
         Ok(src)
     }
 
+    /// Opens a FlatGeobuf from its header: schema, extent, coordinate system, and notes (including
+    /// Z or M values, which reading drops).
     fn new<R: Read + Seek>(r: R, input: Input, name: &str) -> Result<Self> {
-        let reader = FgbReader::open(r).map_err(err)?;
+        Self::prepare(r, input, name)?.finish()
+    }
+
+    /// Reads only metadata; a caller must finish the native date scan before using the source.
+    fn prepare<R: Read + Seek>(r: R, input: Input, name: &str) -> Result<FgbOpen> {
+        let reader = open_reader(r)?;
         let h = reader.header();
-        let mut notes = Vec::new();
-        // The code is an EPSG one only when the organization is EPSG (or not given, which means EPSG).
-        let epsg_org = h.crs().is_none_or(|c| c.org().is_none_or(|o| o.eq_ignore_ascii_case("epsg")));
-        let code = h.crs().map(|c| c.code()).and_then(|c| u32::try_from(c).ok()).filter(|c| *c > 0 && epsg_org);
-        if !epsg_org && let Some(org) = h.crs().and_then(|c| c.org()) {
-            notes.push(format!("its coordinate system is defined by {org}, not EPSG; read as longitude/latitude"));
+        let mut notes = crate::loss::Notes::new();
+        let reproject = header_reproject(h.crs(), &mut notes)?;
+        let mut date_columns = Vec::new();
+        let mut fields = Vec::new();
+        let mut slots = Vec::new();
+        let mut kinds = Vec::new();
+        let mut left_out = Vec::new();
+        for c in h.columns().iter().flat_map(|cols| cols.iter()) {
+            kinds.push(c.type_());
+            match field_type(c.type_()) {
+                Some(ty) => {
+                    if c.type_() == ColumnType::DateTime {
+                        date_columns.push(fields.len());
+                    }
+                    slots.push(Some(fields.len()));
+                    fields.push(Field::new(c.name().to_string(), ty));
+                }
+                None => {
+                    slots.push(None);
+                    left_out.push((c.name().to_string(), "binary".to_string()));
+                }
+            }
         }
-        // A coordinate system described (by WKT or name) but without an EPSG code can't be converted.
-        if code.is_none() && h.crs().is_some_and(|c| c.wkt().is_some_and(|w| !w.contains("WGS 84") && !w.contains("WGS84"))) {
-            notes.push("its coordinate system has no EPSG code; read as longitude/latitude".into());
-        }
-        let reproject = Reproject::from_epsg(code, &mut notes);
-        let fields = h
-            .columns()
-            .map(|cols| cols.iter().map(|c| Field::new(c.name().to_string(), field_type(c.type_()))).collect())
-            .unwrap_or_default();
         let geometry_type = {
             use flatgeobuf::GeometryType as G;
             match h.geometry_type() {
@@ -98,30 +297,106 @@ impl FgbSource {
             })
             .unwrap_or(Extent::EMPTY);
         let count = h.features_count();
-        let info = SourceInfo {
+        let mut info = SourceInfo {
             name: h.name().filter(|n| !n.trim().is_empty()).unwrap_or(name).to_string(),
             format: "FlatGeobuf",
             geometry_type,
             fields,
             extent,
             count: (count > 0).then_some(count),
-            crs: reproject.label(),
+            crs: reproject.info_crs(),
             // The crate's index search assumes the default node size; other files are scanned.
             indexed: h.index_node_size() == flatgeobuf::packed_r_tree::PackedRTree::DEFAULT_NODE_SIZE && count > 0,
             notes,
+            zm_dropped: false,
         };
-        let mut src = FgbSource { info, input, reproject };
-        if src.info.geometry_type == GeometryType::None {
-            src.info.geometry_type = src.peek_kind();
+        info.note_columns(
+            &left_out,
+            ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
+        );
+        if h.has_z() || h.has_m() {
+            info.drop_zm((count > 0).then_some(count));
         }
-        Ok(src)
+        let src = FgbSource {
+            guard: crate::open_guard::Kept::now(),
+            info,
+            input,
+            reproject,
+            slots,
+            kinds,
+            #[cfg(not(target_arch = "wasm32"))]
+            _workspace: None,
+        };
+        Ok(FgbOpen { source: src, date_columns })
     }
 
-    /// Reads a request; `scan` ignores the index.
+    /// Classifies local DateTime columns by a complete, cancellable pass. Time-only columns
+    /// stay text; all-date columns become Date. Remote sources retain text to keep range reads.
+    /// Checks Cancel after each decoded feature; reading and verifying one encoded feature
+    /// cannot be interrupted midway.
+    fn classify_dates<R: Read + Seek>(&mut self, reader: R, columns: &[usize]) -> Result<()> {
+        crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
+        let mut states = vec![0u8; self.info.fields.len()];
+        let mut iter = open_reader(reader)?.select_all().map_err(err)?;
+        let kind = iter.geometry_type();
+        while let Some(feature) = iter.next().map_err(err)? {
+            crate::progress::step(1)?;
+            let mut props = Props {
+                fields: &self.info.fields,
+                slots: &self.slots,
+                values: vec![Value::Null; self.info.fields.len()],
+                unread_dates: Vec::new(),
+                rounded_dates: Vec::new(),
+            };
+            // Reads skip a feature with unreadable properties or geometry and report it in
+            // Batch::skipped. Such a feature must not influence the inferred date type either: its
+            // geometry is converted as a read converts it, which costs this pass one conversion of
+            // each geometry. A cheaper check would have to copy what the conversion refuses.
+            if geometry_of(feature, kind).is_none()
+                || !properties_fit(feature, &self.kinds)
+                || feature.process_properties(&mut props).is_err()
+            {
+                continue;
+            }
+            for &k in columns {
+                if let Some(Value::Text(s)) = props.values.get(k) {
+                    let state = if crate::Date::parse(s).is_some() {
+                        1
+                    } else if crate::DateTime::parse_rounding(s).is_some() {
+                        2
+                    } else if is_clock(s) {
+                        4
+                    } else {
+                        0
+                    };
+                    if let Some(v) = states.get_mut(k) {
+                        *v |= state;
+                    }
+                }
+            }
+        }
+        for &k in columns {
+            if let Some(field) = self.info.fields.get_mut(k) {
+                field.ty = match states.get(k).copied().unwrap_or(0) {
+                    1 => FieldType::Date,
+                    s if s & 4 != 0 => FieldType::Text,
+                    _ => FieldType::DateTime,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a request; `scan` ignores the index. A full geometry scan for a spatial request
+    /// counts features and checks Cancel between them.
     fn read_with<R: Read + Seek>(&self, open: &impl Fn() -> Result<R>, req: &Request, scan: bool) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
-        let reader = FgbReader::open(open()?).map_err(err)?;
-        let native = req.extent.map(|e| self.reproject.extent_from_lonlat(&e));
+        let native = self.reproject.request_box(req);
+        // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
+        if limit == 0 && req.extent.is_some() && native.is_none() {
+            return Err(super::unbounded_count());
+        }
+        let reader = open_reader(open()?)?;
         let indexed = native.filter(|_| self.info.indexed && !scan);
         // Feature numbers in the file, for ids that stay put between reads: the index search's
         // results, in the order the selection visits them.
@@ -141,31 +416,48 @@ impl FgbSource {
             return self.read_with(open, req, true);
         }
         // Without an index, an extent is tested on each feature: sample the matches as they come.
-        let late = native.is_some() && indexed.is_none();
+        // That includes one the file's system couldn't bound (`native` is `None`).
+        let late = req.extent.is_some() && indexed.is_none();
         let matched = iter.features_count().map(|n| n as u64).or(self.info.count).unwrap_or(0);
         let mut sample = if late || matched == 0 { Sampler::new(limit) } else { Sampler::with_total(limit, matched) };
         let mut out = Batch::default();
         let mut n = 0u64;
+        if late {
+            crate::progress::begin(usize::try_from(matched).unwrap_or(0));
+        }
+        let kind = iter.geometry_type();
         while let Some(f) = iter.next().map_err(err)? {
+            if late {
+                crate::progress::step(1)?;
+            }
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
             // A cheap skip when the sample won't take this feature (the extent isn't tested yet).
             if !late && !sample.wants() {
                 continue;
             }
-            let geometry = f.to_wkb(CoordDimensions::xy()).ok().as_deref().and_then(wkb::decode).and_then(|g| self.reproject.geometry(g));
+            let geometry = geometry_of(f, kind).and_then(|g| self.reproject.place(g, req));
             let Some(geometry) = geometry else {
                 out.skipped += 1;
                 continue;
             };
-            if !in_request(&geometry, req) || (late && !sample.wants()) {
+            if !geometry.inside || (late && !sample.wants()) {
                 continue;
             }
-            let mut props = Props { fields: &self.info.fields, values: vec![Value::Null; self.info.fields.len()] };
-            if f.process_properties(&mut props).is_err() {
+            let geometry = geometry.geometry;
+            let mut props = Props {
+                fields: &self.info.fields,
+                slots: &self.slots,
+                values: vec![Value::Null; self.info.fields.len()],
+                unread_dates: Vec::new(),
+                rounded_dates: Vec::new(),
+            };
+            if !properties_fit(f, &self.kinds) || f.process_properties(&mut props).is_err() {
                 out.skipped += 1;
                 continue;
             }
+            super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
+            super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
             sample.keep(Feature { id, geometry: Some(geometry), attrs: props.values });
         }
         out.matched = if late || matched == 0 { sample.seen() } else { matched };
@@ -174,21 +466,116 @@ impl FgbSource {
         Ok(out)
     }
 
+    /// Visits the features a complete [`FgbSource::read_with`] of `extent` gives, in the same
+    /// order and with the same ids, a chunk at a time. An extent read through the index holds
+    /// the feature numbers it finds (8 bytes each) for the ids, as a read does. Counts candidates
+    /// and checks Cancel before filtering, including candidates the view does not keep.
+    fn visit_with<R: Read + Seek>(
+        &self,
+        open: &impl Fn() -> Result<R>,
+        req: &Request,
+        area: bool,
+        filter: Option<&super::AreaQuery>,
+        chunks: &mut super::chunk_memory::Chunker<'_>,
+    ) -> Result<Batch> {
+        let reader = open_reader(open()?)?;
+        let native = self.reproject.request_box(req);
+        let indexed = native.filter(|_| self.info.indexed);
+        let mut numbers: Option<Vec<u64>> = match indexed {
+            Some(e) => Some(self.search(open()?, &e)?),
+            None => None,
+        };
+        let mut iter = match indexed {
+            Some(e) => reader.select_bbox(e.min_x, e.min_y, e.max_x, e.max_y).map_err(err)?,
+            None => reader.select_all().map_err(err)?,
+        };
+        // As in a read: an index walk that disagrees with the selection is not trusted for ids.
+        if let Some(nums) = &numbers
+            && iter.features_count() != Some(nums.len())
+        {
+            numbers = None;
+            iter = open_reader(open()?)?.select_all().map_err(err)?;
+        }
+        let mut out = Batch { complete: true, ..Batch::default() };
+        let mut unlocated = 0;
+        let mut n = 0u64;
+        crate::progress::begin(iter.features_count().unwrap_or(0));
+        let kind = iter.geometry_type();
+        while let Some(f) = iter.next().map_err(err)? {
+            crate::progress::step(1)?;
+            n += 1;
+            let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
+            let Some(geometry) = self.place_feature(f, kind, req, area, &mut out.skipped, &mut unlocated) else {
+                continue;
+            };
+            if !geometry.inside {
+                continue;
+            }
+            let geometry = geometry.geometry;
+            let mut props = Props {
+                fields: &self.info.fields,
+                slots: &self.slots,
+                values: vec![Value::Null; self.info.fields.len()],
+                unread_dates: Vec::new(),
+                rounded_dates: Vec::new(),
+            };
+            if !properties_fit(f, &self.kinds) || f.process_properties(&mut props).is_err() {
+                out.skipped += 1;
+                continue;
+            }
+            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            if filter.is_some_and(|query| !query.matches(&feature)) {
+                continue;
+            }
+            super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
+            super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
+            out.matched += 1;
+            chunks.push(feature)?;
+        }
+        chunks.flush()?;
+        out.notes.extend(super::unlocated_area_note(unlocated));
+        Ok(out)
+    }
+
+    /// Places a decoded row and counts why it was left out. Area imports distinguish a missing
+    /// location from a malformed record, while other reads keep their existing skipped count.
+    fn place_feature(
+        &self,
+        feature: &flatgeobuf::FgbFeature,
+        kind: GeometryKind,
+        req: &Request,
+        area: bool,
+        skipped: &mut usize,
+        unlocated: &mut usize,
+    ) -> Option<super::Fitted> {
+        let decoded = if area { area_geometry(feature, kind) } else { geometry_of(feature, kind).map(Some) };
+        if matches!(decoded, Some(None)) {
+            *unlocated += 1;
+            return None;
+        }
+        let placed = decoded.flatten().and_then(|g| self.reproject.place(g, req));
+        *skipped += usize::from(placed.is_none());
+        placed
+    }
+
     /// The geometry type of a file that declares none (mixed output), from its first features: a
     /// read that stops there, not a pass over the file.
     fn peek_kind(&self) -> GeometryType {
         let first = |r: Box<dyn ReadSeek>| -> Option<GeometryType> {
-            let mut iter = FgbReader::open(r).ok()?.select_all().ok()?;
+            let mut iter = open_reader(r).ok()?.select_all().ok()?;
+            let kind = iter.geometry_type();
             for _ in 0..16 {
                 let f = iter.next().ok()??;
-                if let Some(g) = f.to_wkb(CoordDimensions::xy()).ok().as_deref().and_then(wkb::decode) {
+                if let Some(g) = geometry_of(f, kind) {
                     return Some(g.kind());
                 }
             }
             None
         };
         let r: Option<Box<dyn ReadSeek>> = match &self.input {
-            Input::Path(p) => std::fs::File::open(p).ok().map(|f| Box::new(BufReader::new(f)) as Box<dyn ReadSeek>),
+            Input::Path(p, original) => {
+                open_input_file(p, original.as_deref().map(Vec::as_slice)).ok().map(|f| Box::new(BufReader::new(f)) as Box<dyn ReadSeek>)
+            }
             Input::Bytes(b) => Some(Box::new(Cursor::new(b.clone()))),
             Input::Remote(f) => Some(Box::new(remote::Reader::new(f.clone()))),
         };
@@ -290,7 +677,7 @@ impl FgbSource {
     /// The features a native extent meets, by the index, a level at a time: each level's nodes
     /// are asked for together, so a search takes as many rounds of fetching as the tree has
     /// levels. A level too large to fetch for one read is thinned (every n-th branch followed).
-    fn remote_search(&self, f: &Remote, index: u64, e: &Extent) -> Result<Hits> {
+    fn remote_search(&self, f: &Remote, index: u64, e: &Extent, complete: bool) -> Result<Hits> {
         let count = self.info.count.unwrap_or(0);
         let node_size = u64::from(flatgeobuf::packed_r_tree::PackedRTree::DEFAULT_NODE_SIZE);
         let levels = level_bounds(count, node_size).ok_or_else(|| DataError::Format("FlatGeobuf: an impossible index".into()))?;
@@ -304,7 +691,13 @@ impl FgbSource {
         while let Some(&(start, end)) = levels.get(level) {
             // Too many nodes to fetch for one view: follow an evenly spread part of them.
             let budget = usize::try_from(INDEX_BUDGET / (NODE * node_size)).unwrap_or(usize::MAX).max(1);
+            if complete {
+                crate::progress::check()?;
+            }
             if queue.len() > budget {
+                if complete {
+                    return Err(area_budget());
+                }
                 // In runs of neighbouring branches: single ones spread out would be fetched as
                 // one range (the gaps between them are smaller than a fetch).
                 let step = queue.len().div_ceil(budget);
@@ -357,16 +750,28 @@ impl FgbSource {
     }
 
     /// A request on a file by its web address: the index search, then the features the sample
-    /// takes, fetched together before any is read; the others are passed over unread.
-    fn read_remote(&self, f: &Arc<Remote>, req: &Request) -> Result<Batch> {
+    /// takes, fetched together before any is read; the others are passed over unread. An unbounded
+    /// spatial read scans every candidate within the budget, counting features and checking Cancel.
+    fn read_remote(&self, f: &Arc<Remote>, req: &Request, complete: bool, area: bool, filter: Option<&super::AreaQuery>) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
-        let native = match req.extent {
-            Some(e) => self.reproject.extent_from_lonlat(&e),
-            None => Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX),
-        };
+        let native = self.reproject.request_box(req);
+        // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
+        if limit == 0 && req.extent.is_some() && native.is_none() {
+            return Err(super::unbounded_count());
+        }
+        let late = req.extent.is_some() && native.is_none();
+        let native = native.unwrap_or(Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX));
         let (index, features) = self.sections(f)?;
-        let hits = self.remote_search(f, index, &native)?;
+        let hits = self.remote_search(f, index, &native, complete)?;
+        if late && hits.thin > 1 {
+            return Err(remote::view_budget());
+        }
         let n = hits.items.len();
+        if complete && filter.is_none() && n > limit {
+            return Err(DataError::Format(format!(
+                "FlatGeobuf: {n} index matches exceed the {limit} feature read limit; use a smaller box"
+            )));
+        }
         // Each hit's bytes: to the next feature when that follows it, else a guess.
         let size = |k: usize| -> u64 {
             match (hits.items.get(k), hits.items.get(k + 1)) {
@@ -376,13 +781,23 @@ impl FgbSource {
         };
         // A sample: runs of consecutive features, every `step`-th run (fewer when their bytes
         // would be more than a read may fetch).
-        let mut step = usize::try_from(stride(n as u64, limit)).unwrap_or(usize::MAX).max(1);
+        // A refused native view must match geometry before any feature is sampled away.
+        let mut step = if late || complete { 1 } else { usize::try_from(stride(n as u64, limit)).unwrap_or(usize::MAX).max(1) };
         // Runs short enough for the sample to be spread over many places.
         let run = (limit / 256).clamp(1, RUN);
         let taken = |k: usize, step: usize| step == 1 || (k / run).is_multiple_of(step);
         loop {
             let bytes: u64 = (0..n).filter(|&k| taken(k, step)).map(size).sum();
-            if bytes <= FEATURE_BUDGET || step >= n.max(1) {
+            if bytes <= FEATURE_BUDGET {
+                break;
+            }
+            if complete {
+                return Err(area_budget());
+            }
+            if late {
+                return Err(remote::view_budget());
+            }
+            if step >= n.max(1) {
                 break;
             }
             step = step.saturating_mul(2);
@@ -420,56 +835,175 @@ impl FgbSource {
             at.insert(pos, Arc::new(bytes));
         }
         let stand_ins = Arc::new(remote::StandIns { at });
-        let reader = FgbReader::open(remote::Reader::with_stand_ins(f.clone(), stand_ins)).map_err(err)?;
+        let reader = open_reader(remote::Reader::with_stand_ins(f.clone(), stand_ins))?;
         let mut iter = reader.select_bbox(native.min_x, native.min_y, native.max_x, native.max_y).map_err(err)?;
         // The crate's search must find what this one did (it reads the nodes fetched for it).
         if iter.features_count() != Some(n) {
             return Err(DataError::Format("FlatGeobuf: the index search found a different set of features".into()));
         }
         let mut out = Batch::default();
+        let mut unlocated = 0;
+        let mut sample = Sampler::new(limit);
         let mut k = 0usize;
+        let mut held_bytes = 0u64;
+        let budget = complete.then(|| super::read_budget::bytes() / 2);
+        let sample_after_geometry = late && !complete;
+        if late || complete {
+            crate::progress::begin(n);
+        }
+        let kind = iter.geometry_type();
         while let Some(feat) = iter.next().map_err(err)? {
+            if late || complete {
+                crate::progress::step(1)?;
+            }
             let this = k;
             k += 1;
             if !taken(this, step) {
                 continue;
             }
             let id = hits.items.get(this).map(|(_, i)| i + 1).unwrap_or(this as u64 + 1);
-            let geometry =
-                feat.to_wkb(CoordDimensions::xy()).ok().as_deref().and_then(wkb::decode).and_then(|g| self.reproject.geometry(g));
-            let Some(geometry) = geometry else {
-                out.skipped += 1;
+            let Some(geometry) = self.place_feature(feat, kind, req, area, &mut out.skipped, &mut unlocated) else {
                 continue;
             };
-            if !in_request(&geometry, req) {
+            if !geometry.inside || (sample_after_geometry && !sample.wants()) {
                 continue;
             }
-            let mut props = Props { fields: &self.info.fields, values: vec![Value::Null; self.info.fields.len()] };
-            if feat.process_properties(&mut props).is_err() {
+            let geometry = geometry.geometry;
+            let mut props = Props {
+                fields: &self.info.fields,
+                slots: &self.slots,
+                values: vec![Value::Null; self.info.fields.len()],
+                unread_dates: Vec::new(),
+                rounded_dates: Vec::new(),
+            };
+            if !properties_fit(feat, &self.kinds) || feat.process_properties(&mut props).is_err() {
                 out.skipped += 1;
                 continue;
             }
-            out.features.push(Feature { id, geometry: Some(geometry), attrs: props.values });
-            if out.features.len() >= limit {
-                break;
+            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            if filter.is_some_and(|query| !query.matches(&feature)) {
+                continue;
+            }
+            if complete && out.features.len() == limit {
+                return Err(DataError::Format(format!(
+                    "FlatGeobuf: the requested area exceeds the {limit} feature read limit; use a smaller box"
+                )));
+            }
+            super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
+            super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
+            if let Some(budget) = budget {
+                held_bytes = held_bytes.saturating_add(super::memory::feature_bytes(&feature) as u64);
+                let slots = (out.features.len() + 1).saturating_mul(2 * std::mem::size_of::<Feature>()) as u64;
+                if held_bytes.saturating_add(slots) > budget {
+                    return Err(area_budget());
+                }
+            }
+            if sample_after_geometry {
+                sample.keep(feature);
+            } else {
+                out.features.push(feature);
+                if !complete && out.features.len() >= limit {
+                    break;
+                }
             }
         }
-        out.matched = (n as u64).saturating_mul(hits.thin);
-        out.complete = step == 1 && hits.thin == 1;
+        if sample_after_geometry {
+            out.matched = sample.seen();
+            out.complete = sample.complete();
+            out.features = sample.items;
+        } else {
+            out.matched = if complete { out.features.len() as u64 } else { (n as u64).saturating_mul(hits.thin) };
+            out.complete = step == 1 && hits.thin == 1;
+        }
+        out.notes.extend(super::unlocated_area_note(unlocated));
         Ok(out)
     }
 }
 
+/// Says what an area read through the spatial index can't count. A writer gives a row without a
+/// location whatever box it likes in the index: an empty one, which no search meets, or the box of
+/// the row before it. A search finds only those whose box meets the area, which it counts
+/// ([`super::unlocated_area_note`]); the rest go unseen. A file read without its index counts all.
+fn unindexed_rows_note(mut batch: Batch) -> Batch {
+    batch.notes.push(crate::loss::Note::plain(
+        "rows without a location are found only where the file's spatial index places them, so any it places outside the area may have been left out uncounted"
+            .to_string(),
+    ));
+    batch
+}
+
+fn area_budget() -> DataError {
+    DataError::Format("FlatGeobuf: the requested area exceeds the read budget; use a smaller box".into())
+}
+
 impl FeatureSource for FgbSource {
+    fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
+        let input = match &self.input {
+            Input::Remote(file) => return self.read_remote(file, req, true, true, filter).map(unindexed_rows_note),
+            Input::Bytes(input) => input,
+            Input::Path(..) => return Err(DataError::Unsupported("a URL area read from a local path".into())),
+        };
+        let mut features: Vec<Feature> = Vec::new();
+        let mut owned_bytes = 0usize;
+        // The download, the current chunk, and row-to-column conversion also use memory.
+        let budget = usize::try_from(super::read_budget::bytes() / 2).unwrap_or(usize::MAX);
+        let mut collect = |mut chunk: Vec<Feature>| {
+            let new_len = features.len() + chunk.len();
+            if new_len > req.limit {
+                return Err(DataError::Format(format!(
+                    "FlatGeobuf: the requested area exceeds the {} feature read limit; use a smaller box",
+                    req.limit
+                )));
+            }
+            owned_bytes = chunk.iter().fold(owned_bytes, |n, f| n.saturating_add(super::chunk_memory::feature_bytes(f)));
+            let affordable = budget.saturating_sub(owned_bytes) / std::mem::size_of::<Feature>();
+            if features.capacity().max(new_len) > affordable {
+                return Err(area_budget());
+            }
+            if new_len > features.capacity() {
+                // Grow in steps that amortize copies, charging the spare slots to the read.
+                let capacity = features.capacity().saturating_mul(2).max(new_len).min(affordable.min(req.limit));
+                features.try_reserve_exact(capacity - features.len()).map_err(|_| area_budget())?;
+            }
+            features.append(&mut chunk);
+            Ok(())
+        };
+        let mut chunks = super::chunk_memory::Chunker::new(64 << 10, &mut collect)?;
+        let mut batch = self.visit_with(&|| Ok(Cursor::new(input.clone())), req, true, filter, &mut chunks)?;
+        batch.features = features;
+        Ok(if self.info.indexed { unindexed_rows_note(batch) } else { batch })
+    }
+
     fn info(&self) -> &SourceInfo {
         &self.info
     }
 
+    /// A read assigns physical record ids even when records are skipped.
+    fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
+        super::dense_one_based_prefix(&batch.features)
+    }
+
+    fn reads_own_box(&self) -> bool {
+        true
+    }
+
+    /// Its own system, in which it gives its features as the file holds them.
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.reproject.crs()
+    }
+
     fn read(&self, req: &Request) -> Result<Batch> {
         match &self.input {
-            Input::Path(p) => self.read_with(&|| Ok(BufReader::new(std::fs::File::open(p)?)), req, false),
+            Input::Path(p, original) => self.read_with(
+                &|| {
+                    self.guard.check(p)?;
+                    Ok(BufReader::new(open_input_file(p, original.as_deref().map(Vec::as_slice))?))
+                },
+                req,
+                false,
+            ),
             Input::Bytes(b) => self.read_with(&|| Ok(Cursor::new(b.clone())), req, false),
-            Input::Remote(f) => self.read_remote(f, req),
+            Input::Remote(f) => self.read_remote(f, req, false, false, None),
         }
     }
 
@@ -479,14 +1013,62 @@ impl FeatureSource for FgbSource {
             _ => None,
         }
     }
+
+    /// A file or an upload; a file by its web address is read a view at a time, not in full.
+    fn visits_chunks(&self) -> bool {
+        !matches!(self.input, Input::Remote(_))
+    }
+
+    /// In file order, or the index's order for an extent, as a read; one feature decoded at a
+    /// time from the file or upload.
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let req = Request { extent, ..Request::all() };
+        match &self.input {
+            Input::Path(p, original) => self.visit_with(
+                &|| {
+                    self.guard.check(p)?;
+                    Ok(BufReader::new(open_input_file(p, original.as_deref().map(Vec::as_slice))?))
+                },
+                &req,
+                false,
+                None,
+                &mut chunks,
+            ),
+            Input::Bytes(b) => self.visit_with(&|| Ok(Cursor::new(b.clone())), &req, false, None, &mut chunks),
+            Input::Remote(_) => Err(DataError::Unsupported("a whole FlatGeobuf by its web address read a chunk at a time".into())),
+        }
+    }
+}
+
+/// Every local and remote selection checks feature prefixes before allocating their bodies.
+fn open_reader<R: Read + Seek>(r: R) -> Result<checked::Reader<R>> {
+    checked::Reader::open(r)
 }
 
 fn err(e: flatgeobuf::Error) -> DataError {
     DataError::Format(format!("FlatGeobuf: {e}"))
 }
 
-fn field_type(t: ColumnType) -> FieldType {
-    match t {
+/// Validates a complete ISO clock by supplying a neutral day. The original stays text,
+/// so fractional digits past microseconds are checked as digits but never removed from values.
+fn is_clock(s: &str) -> bool {
+    let s = s.trim();
+    if s.as_bytes().get(2) != Some(&b':') {
+        return false;
+    }
+    let check = if let Some((head, tail)) = s.split_once('.') {
+        let digits = tail.bytes().take_while(|c| c.is_ascii_digit()).count();
+        format!("{head}.{}{}", tail.get(..digits.min(6)).unwrap_or_default(), tail.get(digits..).unwrap_or_default())
+    } else {
+        s.to_string()
+    };
+    crate::DateTime::parse(&format!("2000-01-01T{check}")).is_some()
+}
+
+/// The field type a column is read as; `None` for binary, which RustGIS has no field type for.
+fn field_type(t: ColumnType) -> Option<FieldType> {
+    Some(match t {
         ColumnType::Byte
         | ColumnType::UByte
         | ColumnType::Short
@@ -497,18 +1079,153 @@ fn field_type(t: ColumnType) -> FieldType {
         | ColumnType::ULong => FieldType::Integer,
         ColumnType::Float | ColumnType::Double => FieldType::Double,
         ColumnType::Bool => FieldType::Boolean,
+        ColumnType::Binary => return None,
         _ => FieldType::Text,
+    })
+}
+
+/// A feature's geometry as a read takes it, or `None` when it can't be read: also when it doesn't
+/// hold what the reader indexes ([`geometry_fits`]). `kind` is the file's geometry type, from its
+/// header. Reads and the date pass all convert through this, so they skip the same features.
+fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<crate::Geometry> {
+    if !geometry_fits(feature, kind) {
+        return None;
     }
+    feature.to_wkb(CoordDimensions::xy()).ok().as_deref().and_then(wkb::decode)
+}
+
+/// Decodes area geometry, distinguishing null and empty shapes from malformed geometry.
+fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<Option<crate::Geometry>> {
+    use GeometryKind as K;
+    let Some(g) = feature.fbs_feature().geometry() else { return Some(None) };
+    let kind = if kind == K::Unknown { g.type_() } else { kind };
+    if geometry_part_fits(&g, kind, 0)
+        && let Ok(bytes) = feature.to_wkb(CoordDimensions::xy())
+        && let Some(decoded) = wkb::decode_with_empty(&bytes)
+    {
+        return Some(decoded);
+    }
+    // The geometry converter requires coordinate or part vectors even for these empty shapes.
+    let empty = match kind {
+        K::Point | K::MultiPoint | K::LineString | K::MultiLineString | K::Polygon => {
+            g.xy().is_none_or(|xy| xy.is_empty()) && g.ends().is_none_or(|ends| ends.is_empty())
+        }
+        K::MultiPolygon | K::GeometryCollection => g.parts().is_none_or(|parts| parts.is_empty()),
+        _ => false,
+    };
+    empty.then_some(None)
+}
+
+type GeometryKind = flatgeobuf::GeometryType;
+
+/// Checks coordinate counts and ring or line ends before decoding geometry, including each
+/// nested part. The decoder follows the stored ends and takes only the first coordinate of a
+/// point. Check before decoding to bound nesting and reject malformed geometry, including a
+/// point with extra ordinates that would otherwise be dropped (#3006).
+fn geometry_fits(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> bool {
+    // As the reader does: the file's type, or the feature's own when the file says Unknown.
+    feature.fbs_feature().geometry().is_none_or(|g| {
+        let kind = if kind == GeometryKind::Unknown { g.type_() } else { kind };
+        geometry_part_fits(&g, kind, 0)
+    })
+}
+
+/// [`geometry_fits`] for `g`, read as `kind`.
+fn geometry_part_fits(g: &flatgeobuf::Geometry<'_>, kind: GeometryKind, depth: u32) -> bool {
+    use GeometryKind as K;
+    // Parts within parts are a collection's; a file nesting them deeper is refused, not followed.
+    if depth > 32 {
+        return false;
+    }
+    // These are read from their parts alone: their own xy and ends are never looked at.
+    let from_parts = matches!(
+        kind,
+        K::MultiPolygon
+            | K::PolyhedralSurface
+            | K::GeometryCollection
+            | K::MultiCurve
+            | K::MultiSurface
+            | K::CompoundCurve
+            | K::CurvePolygon
+    );
+    if !from_parts {
+        let values = g.xy().map_or(0, |xy| xy.len());
+        // A point holds exactly one pair; the decoder only reads its first pair.
+        if !values.is_multiple_of(2) || (kind == K::Point && values != 2) {
+            return false;
+        }
+        // Ends are read only for these kinds, and only when there are two or more of them.
+        let reads_ends = matches!(kind, K::Polygon | K::MultiLineString | K::Triangle | K::TIN);
+        if let Some(ends) = g.ends().filter(|ends| reads_ends && ends.len() > 1) {
+            let mut last = 0usize;
+            for end in ends.iter() {
+                let end = usize::try_from(end).unwrap_or(usize::MAX);
+                if end < last || end.saturating_mul(2) > values {
+                    return false;
+                }
+                last = end;
+            }
+        }
+        // Read from its own xy alone: parts it carries are never looked at.
+        return true;
+    }
+    // A multi-polygon's parts are read as polygons whatever they say; the rest by their own type.
+    g.parts().is_none_or(|parts| {
+        parts.iter().all(|part| {
+            let read_as = if matches!(kind, K::MultiPolygon | K::PolyhedralSurface) { K::Polygon } else { part.type_() };
+            geometry_part_fits(&part, read_as, depth + 1)
+        })
+    })
+}
+
+/// Whether a feature's property bytes hold what they say, laid out as FlatGeobuf has them: each a
+/// column index (`u16`), then the value, its width fixed by the column's type, or a `u32` length
+/// and that many bytes for text, JSON, date-times and binary. A feature that fails this check
+/// is skipped as unreadable before any of its properties are processed.
+fn properties_fit(feature: &flatgeobuf::FgbFeature, kinds: &[ColumnType]) -> bool {
+    let Some(bytes) = feature.fbs_feature().properties().map(|p| p.bytes()) else { return true };
+    let mut at = 0usize;
+    // As the reader does, a single byte left at the end is ignored.
+    while at.saturating_add(1) < bytes.len() {
+        let Some(&[lo, hi]) = bytes.get(at..at + 2) else { return false };
+        at += 2;
+        // An index past the columns is the reader's own error, not a panic.
+        let Some(kind) = kinds.get(usize::from(u16::from_le_bytes([lo, hi]))) else { return true };
+        let width = match *kind {
+            ColumnType::Byte | ColumnType::UByte | ColumnType::Bool => 1,
+            ColumnType::Short | ColumnType::UShort => 2,
+            ColumnType::Int | ColumnType::UInt | ColumnType::Float => 4,
+            ColumnType::Long | ColumnType::ULong | ColumnType::Double => 8,
+            ColumnType::String | ColumnType::Json | ColumnType::DateTime | ColumnType::Binary => {
+                let Some(&[a, b, c, d]) = bytes.get(at..at.saturating_add(4)) else { return false };
+                at += 4;
+                usize::try_from(u32::from_le_bytes([a, b, c, d])).unwrap_or(usize::MAX)
+            }
+            // A type the reader doesn't know: it reads nothing for it, and neither does this.
+            _ => 0,
+        };
+        match at.checked_add(width) {
+            Some(end) if end <= bytes.len() => at = end,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Collects a feature's properties into values in field order.
 struct Props<'a> {
     fields: &'a [Field],
+    /// The field of each header column (see [`FgbSource::slots`]).
+    slots: &'a [Option<usize>],
     values: Vec<Value>,
+    unread_dates: Vec<usize>,
+    rounded_dates: Vec<usize>,
 }
 
 impl PropertyProcessor for Props<'_> {
     fn property(&mut self, idx: usize, _name: &str, v: &ColumnValue) -> flatgeobuf::geozero::error::Result<bool> {
+        // A column left out (binary), or past the header's.
+        let Some(&Some(idx)) = self.slots.get(idx) else { return Ok(false) };
         let value = match v {
             ColumnValue::Byte(x) => Value::Int(i64::from(*x)),
             ColumnValue::UByte(x) => Value::Int(i64::from(*x)),
@@ -527,6 +1244,15 @@ impl PropertyProcessor for Props<'_> {
         // Integers in a Double column stay numbers of the column's type.
         let value = match (self.fields.get(idx).map(|f| f.ty), value) {
             (Some(FieldType::Double), Value::Int(i)) => Value::Float(i as f64),
+            (Some(ty @ (FieldType::Date | FieldType::DateTime)), Value::Text(s)) => {
+                let (value, rounded) = Value::parse_stored_counted(&s, ty);
+                if !s.trim().is_empty() && value.is_null() {
+                    super::unread_date(&mut self.unread_dates, idx);
+                } else if rounded {
+                    super::unread_date(&mut self.rounded_dates, idx);
+                }
+                value
+            }
             (_, v) => v,
         };
         if let Some(slot) = self.values.get_mut(idx) {
@@ -538,49 +1264,617 @@ impl PropertyProcessor for Props<'_> {
 
 /// Writes a dataset as FlatGeobuf, with a spatial index (WGS 84 longitude/latitude).
 pub fn write(ds: &crate::Dataset) -> Result<Vec<u8>> {
+    write_in(ds, Crs::LonLat)
+}
+
+/// Writes a dataset whose geometry is in `crs`'s coordinates as FlatGeobuf, with a spatial index,
+/// the file saying `crs`.
+pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_features(&ds.name, ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| ds.features.visit_row_chunks(add))?;
+    Ok(out)
+}
+
+/// Writes FlatGeobuf with a spatial index to `out`, in `crs`'s coordinates: the features `feed`
+/// hands to the function it is given, a run at a time, their attributes named by `fields`.
+/// Returns how many were left out for having no geometry. The writer keeps each feature in a
+/// temporary file on native targets and holds the encoded features in memory on wasm. Index
+/// construction also holds bounds and an index entry per written feature on both targets.
+///
+/// A point layer's file takes the type of its first point. Should a later one be of the other
+/// kind (a multipoint after points, or a point after multipoints), the export starts again
+/// (feeding the features again) with each feature's type in the file, which a file of one type
+/// can't hold. Nothing reaches `out` before the last feature, so the first run leaves it empty.
+pub(crate) fn write_features(
+    name: &str,
+    geometry_type: GeometryType,
+    fields: &[Field],
+    crs: Crs,
+    out: &mut dyn std::io::Write,
+    feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
+) -> Result<usize> {
+    for mixed_points in [false, true] {
+        if let Some(left_out) = write_run(name, geometry_type, fields, crs, mixed_points, out, feed)? {
+            return Ok(left_out);
+        }
+    }
+    Err(DataError::Format("FlatGeobuf: the export didn't settle on a geometry type".into()))
+}
+
+/// The browser has no physical-memory figure for the planner. Use a fixed share of wasm
+/// memory for staging alongside the separate feature-read and download buffers.
+#[cfg(any(target_arch = "wasm32", test))]
+const STAGING_BUDGET: usize = 256 << 20;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn stage_row(staging: usize, row_bytes: usize) -> Result<usize> {
+    // The encoder doesn't expose its staging size ahead of time. Allow twice the row
+    // estimate for the encoded data and buffer growth, plus 128 bytes for index bookkeeping.
+    let staging = staging.saturating_add(row_bytes.saturating_mul(2).saturating_add(128));
+    if staging > STAGING_BUDGET {
+        return Err(DataError::Format(
+            "FlatGeobuf: the layer exceeds the browser's 256 MiB writer memory budget; export a smaller layer or use the desktop app"
+                .into(),
+        ));
+    }
+    Ok(staging)
+}
+
+#[cfg(test)]
+#[test]
+fn browser_staging_accepts_its_limit_and_refuses_the_next_row() {
+    let full = stage_row((256 << 20) - 256, 64).unwrap();
+    assert_eq!(full, 256 << 20);
+    let error = stage_row(full, 1).unwrap_err().to_string();
+    assert!(error.contains("256 MiB writer memory budget"), "{error}");
+    assert!(stage_row(0, usize::MAX).is_err());
+}
+
+/// One run of [`write_features`], each feature's geometry type in the file when `mixed_points`:
+/// how many were left out, or `None` when a point layer turned out to mix points and
+/// multipoints and the export must start again so. With `mixed_points`, a point layer's
+/// geometry of another kind (a line, a polygon) is refused: a file of mixed types is read as
+/// the layer of its first feature's kind.
+fn write_run(
+    name: &str,
+    geometry_type: GeometryType,
+    fields: &[Field],
+    crs: Crs,
+    mixed_points: bool,
+    out: &mut dyn std::io::Write,
+    feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
+) -> Result<Option<usize>> {
     use flatgeobuf::geozero::wkb::Wkb;
     use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType as G};
-    let ty = match ds.geometry_type {
+    let ty = match geometry_type {
         GeometryType::Point => G::Unknown,
         GeometryType::Polyline => G::MultiLineString,
         GeometryType::Polygon => G::MultiPolygon,
-        GeometryType::None => return Err(DataError::Unsupported("a table without geometry as FlatGeobuf".into())),
+        GeometryType::None => {
+            return Err(DataError::Unsupported("a table without geometry as FlatGeobuf (export it to CSV instead)".into()));
+        }
     };
-    let options = FgbWriterOptions { crs: FgbCrs { code: 4326, ..Default::default() }, ..Default::default() };
-    let mut w = FgbWriter::create_with_options(&ds.name, ty, options).map_err(err)?;
-    for f in &ds.fields {
+    let wkt = crate::raster::wkt::to_wkt(crs);
+    let code = i32::from(crs.epsg());
+    let options = FgbWriterOptions {
+        crs: FgbCrs { org: (code > 0).then_some("EPSG"), code, wkt: wkt.as_deref(), ..Default::default() },
+        detect_type: !mixed_points,
+        ..Default::default()
+    };
+    let mut w = FgbWriter::create_with_options(name, ty, options).map_err(err)?;
+    for f in fields {
         let t = match f.ty {
             FieldType::Integer => ColumnType::Long,
             FieldType::Double => ColumnType::Double,
             FieldType::Boolean => ColumnType::Bool,
             FieldType::Text => ColumnType::String,
+            FieldType::Date | FieldType::DateTime => ColumnType::DateTime,
         };
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
-    for feat in &ds.features {
-        let Some(g) = &feat.geometry else { continue };
-        let mut failed = None;
-        w.add_feature_geom(Wkb(wkb::encode(g)), |out| {
-            use flatgeobuf::geozero::PropertyProcessor;
-            for (i, (f, v)) in ds.fields.iter().zip(&feat.attrs).enumerate() {
-                let r = match v {
-                    Value::Null => continue,
-                    Value::Int(x) => out.property(i, &f.name, &ColumnValue::Long(*x)),
-                    Value::Float(x) => out.property(i, &f.name, &ColumnValue::Double(*x)),
-                    Value::Bool(x) => out.property(i, &f.name, &ColumnValue::Bool(*x)),
-                    Value::Text(x) => out.property(i, &f.name, &ColumnValue::String(x)),
+    let (mut left_out, mut first_multi, mut again) = (0, None, false);
+    #[cfg(target_arch = "wasm32")]
+    let mut staging = 0usize;
+    let fed = feed(&mut |features| {
+        for feat in features {
+            crate::progress::step(1)?;
+            let Some(g) = &feat.geometry else {
+                left_out += 1;
+                continue;
+            };
+            if geometry_type == GeometryType::Point {
+                let multi = match g {
+                    crate::Geometry::Point(_) => Some(false),
+                    crate::Geometry::MultiPoint(_) => Some(true),
+                    _ => None,
                 };
-                if let Err(e) = r {
-                    failed = Some(e.to_string());
+                match (multi, mixed_points) {
+                    (Some(m), false) if *first_multi.get_or_insert(m) != m => {
+                        again = true;
+                        // Stops the traversal; the export starts again.
+                        return Err(DataError::Format("FlatGeobuf: starting again".into()));
+                    }
+                    (None, true) => {
+                        return Err(DataError::Format(format!(
+                            "FlatGeobuf: feature {} of a point layer isn't a point or multipoint",
+                            feat.id
+                        )));
+                    }
+                    _ => {}
                 }
             }
-        })
-        .map_err(|e| DataError::Format(format!("FlatGeobuf: {e}")))?;
-        if let Some(e) = failed {
-            return Err(DataError::Format(format!("FlatGeobuf: {e}")));
+            #[cfg(target_arch = "wasm32")]
+            {
+                let row_bytes = crate::Features::held_bytes_for_rows(std::slice::from_ref(feat));
+                staging = stage_row(staging, row_bytes)?;
+            }
+            // Refuse an invalid date before writing its native column: otherwise another reader
+            // could replace it with null, while this writer reported a successful, lossless export.
+            // A date is what a read takes as one (digits past the microsecond included: the text
+            // is written as it is, and a read rounds it and says so).
+            for (field, value) in fields.iter().zip(&feat.attrs) {
+                if field.ty.is_temporal() && !value.is_null() && Value::parse_stored_counted(&value.to_string(), field.ty).0.is_null() {
+                    return Err(DataError::Format(format!(
+                        "FlatGeobuf: feature {} has an invalid date in '{}'",
+                        feat.id,
+                        crate::io::dbf_notice_name(&field.name)
+                    )));
+                }
+            }
+            let mut failed = None;
+            w.add_feature_geom(Wkb(wkb::encode(g)), |out| {
+                use flatgeobuf::geozero::PropertyProcessor;
+                for (i, (f, v)) in fields.iter().zip(&feat.attrs).enumerate() {
+                    let r = match v {
+                        Value::Null => continue,
+                        Value::Int(x) => out.property(i, &f.name, &ColumnValue::Long(*x)),
+                        Value::Float(x) => out.property(i, &f.name, &ColumnValue::Double(*x)),
+                        Value::Bool(x) => out.property(i, &f.name, &ColumnValue::Bool(*x)),
+                        // A date field's text as its day (a midnight `…T00:00:00` too), so a read
+                        // still finds a column of dates; a date-time's text as it is.
+                        Value::Text(x) if f.ty == FieldType::Date => match Value::parse_stored_counted(x, f.ty).0 {
+                            Value::Date(d) => out.property(i, &f.name, &ColumnValue::DateTime(&d.to_string())),
+                            _ => out.property(i, &f.name, &ColumnValue::DateTime(x)),
+                        },
+                        Value::Text(x) if f.ty == FieldType::DateTime => out.property(i, &f.name, &ColumnValue::DateTime(x)),
+                        Value::Text(x) => out.property(i, &f.name, &ColumnValue::String(x)),
+                        // A midnight in a date field as its day, as text that is one.
+                        Value::DateTime(t) if f.ty == FieldType::Date && t.is_date() => {
+                            out.property(i, &f.name, &ColumnValue::DateTime(&t.date().to_string()))
+                        }
+                        Value::Date(_) | Value::DateTime(_) => out.property(i, &f.name, &ColumnValue::DateTime(&v.to_string())),
+                    };
+                    if let Err(e) = r {
+                        failed = Some(e.to_string());
+                    }
+                }
+            })
+            .map_err(|e| DataError::Format(format!("FlatGeobuf: {e}")))?;
+            if let Some(e) = failed {
+                return Err(DataError::Format(format!("FlatGeobuf: {e}")));
+            }
+        }
+        Ok(())
+    });
+    if again {
+        return Ok(None);
+    }
+    fed?;
+    w.write(out).map_err(err)?;
+    Ok(Some(left_out))
+}
+
+#[cfg(test)]
+mod geometry_fits_tests {
+    use super::{GeometryKind, geometry_part_fits};
+    use flatbuffers::FlatBufferBuilder;
+    use flatgeobuf::{Geometry, GeometryArgs};
+
+    /// `g`, built in a buffer of its own, as the reader would see it.
+    fn fits(build: impl FnOnce(&mut FlatBufferBuilder<'static>) -> flatbuffers::WIPOffset<Geometry<'static>>, kind: GeometryKind) -> bool {
+        let mut fbb = FlatBufferBuilder::new();
+        let root = build(&mut fbb);
+        fbb.finish(root, None);
+        let g = flatbuffers::root::<Geometry>(fbb.finished_data()).unwrap();
+        geometry_part_fits(&g, kind, 0)
+    }
+
+    fn square<'a>(fbb: &mut FlatBufferBuilder<'a>) -> flatbuffers::WIPOffset<Geometry<'a>> {
+        let xy = fbb.create_vector(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        Geometry::create(fbb, &GeometryArgs { xy: Some(xy), type_: GeometryKind::Polygon, ..Default::default() })
+    }
+
+    /// A multi-polygon whose own `xy` is there but empty reads from its parts, so it fits; a point
+    /// with an empty or absent `xy` doesn't, nor a collection's point part (#3006).
+    #[test]
+    fn a_point_is_held_to_its_coordinate_and_a_multi_part_geometry_is_not() {
+        let multi = |kind| {
+            fits(
+                |fbb| {
+                    let part = square(fbb);
+                    let parts = fbb.create_vector(&[part]);
+                    let xy = fbb.create_vector::<f64>(&[]);
+                    Geometry::create(fbb, &GeometryArgs { xy: Some(xy), parts: Some(parts), type_: kind, ..Default::default() })
+                },
+                kind,
+            )
+        };
+        assert!(multi(GeometryKind::MultiPolygon));
+        assert!(multi(GeometryKind::GeometryCollection), "its polygon part fits");
+        // Read as a point, as a file whose header says Point reads it: refused.
+        assert!(!multi(GeometryKind::Point));
+        let empty_point = |fbb: &mut FlatBufferBuilder<'static>| {
+            let xy = fbb.create_vector::<f64>(&[]);
+            Geometry::create(fbb, &GeometryArgs { xy: Some(xy), type_: GeometryKind::Point, ..Default::default() })
+        };
+        assert!(!fits(empty_point, GeometryKind::Point));
+        let no_xy = |fbb: &mut FlatBufferBuilder<'static>| {
+            Geometry::create(fbb, &GeometryArgs { type_: GeometryKind::Point, ..Default::default() })
+        };
+        assert!(!fits(no_xy, GeometryKind::Point), "a point with no xy at all is refused too");
+        let collection = fits(
+            |fbb| {
+                let point = empty_point(fbb);
+                let parts = fbb.create_vector(&[point]);
+                Geometry::create(fbb, &GeometryArgs { parts: Some(parts), type_: GeometryKind::GeometryCollection, ..Default::default() })
+            },
+            GeometryKind::GeometryCollection,
+        );
+        assert!(!collection, "a collection reads its point part as a point");
+        assert!(fits(square, GeometryKind::Polygon));
+        // A multi-polygon's own xy, odd or not, is never read; a polygon's is, parts or not.
+        let odd_own = |kind| {
+            fits(
+                |fbb| {
+                    let part = square(fbb);
+                    let parts = fbb.create_vector(&[part]);
+                    let xy = fbb.create_vector(&[1.0, 2.0, 3.0]);
+                    Geometry::create(fbb, &GeometryArgs { xy: Some(xy), parts: Some(parts), type_: kind, ..Default::default() })
+                },
+                kind,
+            )
+        };
+        assert!(odd_own(GeometryKind::MultiPolygon));
+        assert!(!odd_own(GeometryKind::Polygon));
+        // A polygon's parts are never read, so a broken one doesn't refuse it.
+        let polygon_with_broken_part = fits(
+            |fbb| {
+                let xy = fbb.create_vector(&[1.0, 2.0, 3.0]);
+                let part = Geometry::create(fbb, &GeometryArgs { xy: Some(xy), type_: GeometryKind::Point, ..Default::default() });
+                let parts = fbb.create_vector(&[part]);
+                let xy = fbb.create_vector(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+                Geometry::create(
+                    fbb,
+                    &GeometryArgs { xy: Some(xy), parts: Some(parts), type_: GeometryKind::Polygon, ..Default::default() },
+                )
+            },
+            GeometryKind::Polygon,
+        );
+        assert!(polygon_with_broken_part);
+        // Stray ends are refused only where the reader follows them: on a polygon, two or more.
+        let with_ends = |kind, ends: &'static [u32]| {
+            fits(
+                |fbb| {
+                    let xy = fbb.create_vector(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+                    let ends = fbb.create_vector(ends);
+                    Geometry::create(fbb, &GeometryArgs { xy: Some(xy), ends: Some(ends), type_: kind, ..Default::default() })
+                },
+                kind,
+            )
+        };
+        assert!(with_ends(GeometryKind::LineString, &[9, 2]));
+        assert!(with_ends(GeometryKind::MultiPoint, &[9, 2]));
+        assert!(with_ends(GeometryKind::Polygon, &[9]), "one end is never read");
+        assert!(!with_ends(GeometryKind::Polygon, &[2, 9]));
+        assert!(!with_ends(GeometryKind::MultiLineString, &[3, 2]));
+        assert!(with_ends(GeometryKind::Polygon, &[2, 4]));
+    }
+
+    /// A point or a line whose `xy` holds a stray third value is refused (and counted), not read
+    /// with the value dropped unsaid (#3017).
+    #[test]
+    fn a_point_or_a_line_with_an_odd_xy_is_refused() {
+        let odd = |kind| {
+            fits(
+                |fbb| {
+                    let xy = fbb.create_vector(&[1.0, 2.0, 3.0]);
+                    Geometry::create(fbb, &GeometryArgs { xy: Some(xy), type_: kind, ..Default::default() })
+                },
+                kind,
+            )
+        };
+        assert!(!odd(GeometryKind::Point));
+        assert!(!odd(GeometryKind::LineString));
+    }
+
+    /// The layer reader keeps a point with one pair of ordinates and counts a point with
+    /// extra ordinates as skipped (#3017).
+    #[test]
+    fn a_point_with_extra_ordinates_is_skipped_and_said() {
+        use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
+        let mut fbb = FlatBufferBuilder::new();
+        let name = fbb.create_string("p");
+        let header = Header::create(
+            &mut fbb,
+            &HeaderArgs {
+                name: Some(name),
+                geometry_type: GeometryKind::Point,
+                features_count: 1,
+                index_node_size: 0,
+                ..Default::default()
+            },
+        );
+        fbb.finish_size_prefixed(header, None);
+        let header = fbb.finished_data().to_vec();
+        for (coords, expected) in [(&[1.0, 2.0][..], (1, 0)), (&[1.0, 2.0, 3.0][..], (0, 1)), (&[1.0, 2.0, 3.0, 4.0][..], (0, 1))] {
+            let mut fbb = FlatBufferBuilder::new();
+            let xy = fbb.create_vector(coords);
+            let g = Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
+            let f = Feature::create(&mut fbb, &FeatureArgs { geometry: Some(g), ..Default::default() });
+            fbb.finish_size_prefixed(f, None);
+            let file = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], &header, fbb.finished_data()].concat();
+            let (ds, report) = crate::io::read_bytes("p.fgb", &file).unwrap();
+            let kept = ds.features.iter().filter(|f| f.geometry.is_some()).count();
+            assert_eq!((kept, report.skipped), expected, "{coords:?}: {report:?}");
         }
     }
-    let mut out = Vec::new();
-    w.write(&mut out).map_err(err)?;
-    Ok(out)
+
+    /// This writer gives a row without a location the box of the row before it in the index, or
+    /// an empty box, which no search meets, when it comes first: read through the index, by range
+    /// or after a download, the area counts those found and says others may be uncounted.
+    #[test]
+    fn indexed_flatgeobuf_area_says_unlocated_rows_go_uncounted() {
+        use crate::Extent;
+        use crate::loss::LossCode;
+        struct NoGeometry;
+        impl flatgeobuf::geozero::GeozeroDatasource for NoGeometry {
+            fn process<P: flatgeobuf::geozero::FeatureProcessor>(&mut self, _: &mut P) -> flatgeobuf::geozero::error::Result<()> {
+                Ok(())
+            }
+        }
+        for unlocated_first in [false, true] {
+            let mut writer = flatgeobuf::FgbWriter::create("points", GeometryKind::Point).unwrap();
+            let mut point = vec![1u8, 1, 0, 0, 0];
+            point.extend(1f64.to_le_bytes());
+            point.extend(1f64.to_le_bytes());
+            if unlocated_first {
+                writer.add_feature(NoGeometry).unwrap();
+            }
+            writer.add_feature_geom(flatgeobuf::geozero::wkb::Wkb(point), |_| {}).unwrap();
+            if !unlocated_first {
+                writer.add_feature(NoGeometry).unwrap();
+            }
+            let mut bytes = Vec::new();
+            writer.write(&mut bytes).unwrap();
+            let url = format!("https://test.example/indexed-unlocated-{unlocated_first}.fgb");
+            super::super::remote::testing::serve(&url, bytes.clone());
+            let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+            let (send, receive) = std::sync::mpsc::channel();
+            super::super::read_url_extent(&url, extent, None, Box::new(move |result| send.send(result).unwrap()));
+            // test-wait: a range reader that fails to deliver its result should fail the test.
+            let ranged = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+            let fallback = super::super::read_downloaded_extent(&url, bytes, extent, None).unwrap();
+            // After the point, the row shares its box and is found and counted; first, its box is
+            // empty and nothing finds it. Both reads go through the index and agree.
+            let counted = (!unlocated_first).then_some("points: 1 feature without a location was left out of the area");
+            for (ds, report) in [ranged, fallback] {
+                assert_eq!(ds.features.len(), 1);
+                let losses: Vec<_> =
+                    report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+                assert_eq!(losses, counted.into_iter().collect::<Vec<_>>(), "{unlocated_first}");
+                assert!(report.messages.iter().any(|n| n.as_str().contains("left out uncounted")), "{report:?}");
+            }
+        }
+    }
+
+    /// An empty line has no location; a one-vertex line has a place but no shape, so it is
+    /// unreadable. Both are said in one notice.
+    #[test]
+    fn flatgeobuf_area_tells_an_empty_line_from_a_one_vertex_line() {
+        use crate::Extent;
+        use crate::loss::LossCode;
+        use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
+        let records: [&[f64]; 3] = [&[1.0, 1.0, 2.0, 2.0], &[], &[1.5, 1.5]];
+        let mut fbb = FlatBufferBuilder::new();
+        let name = fbb.create_string("lines");
+        let header = Header::create(
+            &mut fbb,
+            &HeaderArgs {
+                name: Some(name),
+                geometry_type: GeometryKind::LineString,
+                features_count: records.len() as u64,
+                index_node_size: 0,
+                ..Default::default()
+            },
+        );
+        fbb.finish_size_prefixed(header, None);
+        let mut bytes = [b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0].to_vec();
+        bytes.extend_from_slice(fbb.finished_data());
+        for xy in records {
+            fbb.reset();
+            let xy = fbb.create_vector(xy);
+            let geometry = Some(Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() }));
+            let row = Feature::create(&mut fbb, &FeatureArgs { geometry, ..Default::default() });
+            fbb.finish_size_prefixed(row, None);
+            bytes.extend_from_slice(fbb.finished_data());
+        }
+        let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+        let (ds, report) = super::super::read_downloaded_extent("https://example.com/lines.fgb", bytes, extent, None).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+        assert_eq!(losses, ["lines: 1 feature without a location and 1 unreadable row were left out of the area"]);
+    }
+
+    #[test]
+    fn flatgeobuf_area_distinguishes_unlocated_and_unreadable_rows() {
+        use crate::Extent;
+        use crate::loss::LossCode;
+        use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
+        let points: [Option<&[f64]>; 4] = [Some(&[1.0, 1.0]), None, Some(&[]), Some(&[2.0, 2.0, 3.0])];
+        for records in [&points[..1], &points[..]] {
+            let mut fbb = FlatBufferBuilder::new();
+            let name = fbb.create_string("points");
+            let header = Header::create(
+                &mut fbb,
+                &HeaderArgs {
+                    name: Some(name),
+                    geometry_type: GeometryKind::Point,
+                    features_count: records.len() as u64,
+                    index_node_size: 0,
+                    ..Default::default()
+                },
+            );
+            fbb.finish_size_prefixed(header, None);
+            let mut bytes = [b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0].to_vec();
+            bytes.extend_from_slice(fbb.finished_data());
+            for coords in records {
+                fbb.reset();
+                let geometry = coords.map(|xy| {
+                    let xy = fbb.create_vector(xy);
+                    Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() })
+                });
+                let row = Feature::create(&mut fbb, &FeatureArgs { geometry, ..Default::default() });
+                fbb.finish_size_prefixed(row, None);
+                bytes.extend_from_slice(fbb.finished_data());
+            }
+            let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+            let (ds, report) = super::super::read_downloaded_extent("https://example.com/points.fgb", bytes, extent, None).unwrap();
+            assert_eq!(ds.features.len(), 1);
+            assert!(report.messages.iter().all(|n| !n.as_str().contains("uncounted")), "read without an index, they are counted");
+            let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+            if records.len() == 1 {
+                assert!(losses.is_empty(), "{losses:?}");
+                assert_eq!(report.skipped, 0);
+            } else {
+                // One notice, both counts named.
+                assert_eq!(losses, ["points: 2 features without a location and 1 unreadable row were left out of the area"]);
+                assert_eq!(report.skipped, 1);
+            }
+        }
+    }
+
+    /// Collections nested around a point are followed 32 levels deep and refused past that, so a
+    /// file can't make the reader recurse without end (#3017).
+    #[test]
+    fn collections_nest_no_deeper_than_the_limit() {
+        let nested = |levels: usize| {
+            fits(
+                |fbb| {
+                    let xy = fbb.create_vector(&[1.0, 2.0]);
+                    let mut g = Geometry::create(fbb, &GeometryArgs { xy: Some(xy), type_: GeometryKind::Point, ..Default::default() });
+                    for _ in 0..levels {
+                        let parts = fbb.create_vector(&[g]);
+                        g = Geometry::create(
+                            fbb,
+                            &GeometryArgs { parts: Some(parts), type_: GeometryKind::GeometryCollection, ..Default::default() },
+                        );
+                    }
+                    g
+                },
+                GeometryKind::GeometryCollection,
+            )
+        };
+        assert!(nested(32));
+        assert!(!nested(33));
+    }
+
+    /// A multi-polygon's parts are read as polygons, so a part's ring end past its coordinates
+    /// refuses the whole feature (#3017).
+    #[test]
+    fn a_multi_polygon_part_with_a_bad_ring_end_is_refused() {
+        let multi = |ends: &'static [u32]| {
+            fits(
+                |fbb| {
+                    let first = square(fbb);
+                    let xy = fbb.create_vector(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+                    let ends = fbb.create_vector(ends);
+                    let second = Geometry::create(
+                        fbb,
+                        &GeometryArgs { xy: Some(xy), ends: Some(ends), type_: GeometryKind::Polygon, ..Default::default() },
+                    );
+                    let parts = fbb.create_vector(&[first, second]);
+                    Geometry::create(fbb, &GeometryArgs { parts: Some(parts), type_: GeometryKind::MultiPolygon, ..Default::default() })
+                },
+                GeometryKind::MultiPolygon,
+            )
+        };
+        assert!(!multi(&[2, 9]));
+        assert!(multi(&[2, 4]));
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    /// A header naming WGS 84 3D (EPSG:4979) with no definition says longitude/latitude, so GDAL's
+    /// copy of it isn't said to be converted; another system's code doesn't.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wgs84_3d_header_says_wgs84() {
+        use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let header = |code: i32| {
+            let options = FgbWriterOptions { crs: FgbCrs { org: Some("EPSG"), code, ..Default::default() }, ..Default::default() };
+            let w = FgbWriter::create_with_options("h", flatgeobuf::GeometryType::Point, options).unwrap();
+            let path = dir.path().join(format!("{code}.fgb"));
+            let mut out = Vec::new();
+            w.write(&mut out).unwrap();
+            std::fs::write(&path, out).unwrap();
+            header_says_wgs84(&path)
+        };
+        assert!(header(4979));
+        assert!(header(4326));
+        assert!(!header(32611));
+    }
+
+    /// A point layer with points and multipoints (as a GeoJSON file gives) is written whole,
+    /// each feature its own kind; a layer of points alone keeps its one geometry type.
+    #[test]
+    fn a_point_layer_mixing_points_and_multipoints_is_written() {
+        use crate::{Coord, Dataset, Geometry};
+        let mut ds = Dataset::new("m", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Int(1)]);
+        ds.push(Some(Geometry::MultiPoint(vec![Coord::new(3.0, 4.0), Coord::new(5.0, 6.0)])), vec![Value::Int(2)]);
+        let bytes = write_in(&ds, Crs::LonLat).unwrap();
+        let (back, _) = crate::io::read_bytes("m.fgb", &bytes).unwrap();
+        let mut got: Vec<(Value, Option<Geometry>)> = back.features.iter().map(|f| (f.attrs[0].clone(), f.geometry.clone())).collect();
+        got.sort_by_key(|(n, _)| n.as_f64().map(|n| n as i64));
+        let want: Vec<(Value, Option<Geometry>)> = ds.features.iter().map(|f| (f.attrs[0].clone(), f.geometry.clone())).collect();
+        assert_eq!(got, want);
+        let mut points = Dataset::new("p", GeometryType::Point, vec![]);
+        points.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        let header = flatgeobuf::FgbReader::open(std::io::Cursor::new(write_in(&points, Crs::LonLat).unwrap())).unwrap();
+        assert_eq!(header.header().geometry_type(), flatgeobuf::GeometryType::Point);
+    }
+
+    /// Fed a chunk at a time (a layer read in place), the multipoint arrives after the point
+    /// has set the file's type: the export starts again and writes both. A line in a point layer
+    /// isn't written into a file of mixed types, which would read back as a line layer.
+    #[test]
+    fn a_streamed_point_layer_mixing_points_and_multipoints_starts_again() {
+        use crate::{Coord, Geometry};
+        let chunks = [
+            vec![Feature { id: 1, geometry: Some(Geometry::Point(Coord::new(1.0, 2.0))), attrs: vec![] }],
+            vec![Feature { id: 2, geometry: Some(Geometry::MultiPoint(vec![Coord::new(3.0, 4.0), Coord::new(5.0, 6.0)])), attrs: vec![] }],
+        ];
+        let mut runs = 0;
+        let mut out = Vec::new();
+        write_features("m", GeometryType::Point, &[], Crs::LonLat, &mut out, &mut |add| {
+            runs += 1;
+            chunks.iter().try_for_each(|c| add(c))
+        })
+        .unwrap();
+        assert_eq!(runs, 2);
+        let (back, _) = crate::io::read_bytes("m.fgb", &out).unwrap();
+        let mut got: Vec<_> = back.features.iter().filter_map(|f| f.geometry.clone()).collect();
+        got.sort_by_key(|g| matches!(g, Geometry::MultiPoint(_)));
+        assert_eq!(got, chunks.iter().flatten().filter_map(|f| f.geometry.clone()).collect::<Vec<_>>());
+        let line = Feature { id: 3, geometry: Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), attrs: vec![] };
+        let with_line = [chunks[0].clone(), chunks[1].clone(), vec![line]];
+        let e = write_features("m", GeometryType::Point, &[], Crs::LonLat, &mut Vec::new(), &mut |add| {
+            with_line.iter().try_for_each(|c| add(c))
+        });
+        assert!(matches!(&e, Err(DataError::Format(m)) if m.contains("feature 3 of a point layer isn't a point")), "{e:?}");
+    }
 }

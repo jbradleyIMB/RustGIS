@@ -9,11 +9,16 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 
+pub(crate) const DISTANCE_UNITS: &[&str] = &["Meters", "Feet", "Kilometers", "Miles"];
+pub(crate) const DISTANCE_UNITS_PREF: &str = "editing_distance_units";
+
 /// Text typed into the panes' forms.
 #[derive(Default)]
 pub struct Forms {
     pub dx: String,
     pub dy: String,
+    /// Remembered units for Move and constant elevation.
+    pub distance_units: String,
     pub angle: String,
     pub factor: String,
     pub template: String,
@@ -52,7 +57,7 @@ fn number(app: &mut RustGisApp, text: &str, what: &str) -> Option<f64> {
     match text.trim().parse::<f64>() {
         Ok(v) if v.is_finite() => Some(v),
         _ => {
-            app.forms.message = Some((crate::i18n::fmt("{what} must be a number", &[("what", tl!(what))]), true));
+            app.forms.message = Some((crate::i18n::fmt("{what} must be a number", &[("what", tl_raw!(what))]), true));
             None
         }
     }
@@ -89,15 +94,27 @@ fn layer_names(app: &RustGisApp, pred: impl Fn(&rustgis_engine::map::Layer) -> b
     app.session.map().layers.iter().filter(|l| pred(l)).map(|l| l.name.clone()).collect()
 }
 
-fn combo(ui: &mut Ui, id: &str, value: &mut String, options: &[String]) {
-    egui::ComboBox::from_id_salt(id).selected_text(value.as_str()).width(170.0).show_ui(ui, |ui| {
-        for o in options {
-            ui.selectable_value(value, o.clone(), o.as_str());
-        }
-    });
+/// A box choosing `value` from `options`, named `name` for its tooltip and screen readers.
+fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) -> egui::Response {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(crate::i18n::shaped(value))
+        .width(crate::widgets::fit(ui, 170.0))
+        .show_ui(ui, |ui| {
+            for o in options {
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
+            }
+        })
+        .response
+        .on_hover_text(tl!(name))
 }
 
 pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    crate::shapeconvert::panel(app, ui);
+    if matches!(app.session.tool, rustgis_engine::Tool::Circle | rustgis_engine::Tool::RotatedBox) {
+        ui.collapsing(tl!("New shape grid"), |ui| crate::annotation::grid_controls(app, ui));
+    }
+    crate::boxedit::panel(app, ui);
+    crate::circleedit::panel(app, ui);
     message(app, ui, t);
     let settings = app.session.map().editing.settings.clone();
     ui.horizontal(|ui| {
@@ -111,32 +128,57 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     });
 
+    let mut units_changed = false;
+    ui.horizontal(|ui| {
+        let unit_label = ui.label(tl!("Distance units"));
+        let _ = egui::ComboBox::from_id_salt(DISTANCE_UNITS_PREF)
+            .selected_text(tl!(&app.forms.distance_units))
+            .show_ui(ui, |ui| {
+                for &unit in DISTANCE_UNITS {
+                    units_changed |= ui.selectable_value(&mut app.forms.distance_units, unit.to_string(), tl!(unit)).changed();
+                }
+            })
+            .response
+            .labelled_by(unit_label.id);
+    });
+    if units_changed && let Some(save) = &app.services.save_pref {
+        save(DISTANCE_UNITS_PREF, &app.forms.distance_units);
+    }
+    let units = app.forms.distance_units.clone();
+
     heading(ui, "Modify Selected Features");
+    // Texts alone (#516): of these tools only Move applies to them (the others turn, scale or cut
+    // shapes, and a text is a point); they are formatted in the Format pane.
+    let only_texts = {
+        let mut rows = app.session.map().layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l, *r))).peekable();
+        rows.peek().is_some() && rows.all(|(l, r)| l.graphics && rustgis_engine::map::graphics::kind(&l.dataset, r) == "text")
+    };
+    let not_for_texts = tl!("Not for texts: a text is edited in the Format pane.");
     egui::Grid::new("modify").num_columns(3).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
-        ui.label(tl!("Move (m)"));
+        ui.label(tl!("Move"));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.forms.dx).hint_text("east").desired_width(52.0));
-            ui.add(egui::TextEdit::singleline(&mut app.forms.dy).hint_text("north").desired_width(52.0));
+            ui.add(egui::TextEdit::singleline(&mut app.forms.dx).hint_text(tl!("east")).desired_width(52.0));
+            ui.add(egui::TextEdit::singleline(&mut app.forms.dy).hint_text(tl!("north")).desired_width(52.0));
         });
         if ui.button(tl!("Move")).clicked() {
             let (tx, ty) = (app.forms.dx.clone(), app.forms.dy.clone());
             if let (Some(dx), Some(dy)) = (number(app, &tx, "East"), number(app, &ty, "North")) {
-                run(app, "edit.move", json!({"dx": dx, "dy": dy}));
+                run(app, "edit.move", json!({"dx": dx, "dy": dy, "units": units}));
             }
         }
         ui.end_row();
-        ui.label(tl!("Rotate (°)"));
-        ui.add(egui::TextEdit::singleline(&mut app.forms.angle).hint_text("90").desired_width(124.0));
-        if ui.button(tl!("Rotate")).clicked() {
+        let input_label = ui.label(tl!("Rotate (°)"));
+        ui.add(egui::TextEdit::singleline(&mut app.forms.angle).hint_text("90").desired_width(124.0)).labelled_by(input_label.id);
+        if ui.add_enabled(!only_texts, egui::Button::new(tl!("Rotate"))).on_disabled_hover_text(not_for_texts).clicked() {
             let t = app.forms.angle.clone();
             if let Some(a) = number(app, &t, "Angle") {
                 run(app, "edit.rotate", json!({"angle": a}));
             }
         }
         ui.end_row();
-        ui.label(tl!("Scale (×)"));
-        ui.add(egui::TextEdit::singleline(&mut app.forms.factor).hint_text("2").desired_width(124.0));
-        if ui.button(tl!("Scale")).clicked() {
+        let input_label = ui.label(tl!("Scale (×)"));
+        ui.add(egui::TextEdit::singleline(&mut app.forms.factor).hint_text("2").desired_width(124.0)).labelled_by(input_label.id);
+        if ui.add_enabled(!only_texts, egui::Button::new(tl!("Scale"))).on_disabled_hover_text(not_for_texts).clicked() {
             let t = app.forms.factor.clone();
             if let Some(k) = number(app, &t, "Scale") {
                 run(app, "edit.scale", json!({"factor": k}));
@@ -146,13 +188,40 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
     ui.horizontal_wrapped(|ui| {
         for (label, id) in [("Merge", "edit.merge"), ("Explode", "edit.explode"), ("Flip Line", "edit.flip")] {
-            if ui.button(tl!(label)).clicked() {
+            if ui.add_enabled(!only_texts, egui::Button::new(tl!(label))).on_disabled_hover_text(not_for_texts).clicked() {
                 run(app, id, Value::Null);
             }
         }
         let split = app.map.split_mode;
-        if ui.selectable_label(split, tl!("Split (click the line)")).clicked() {
+        // Toggles: one that is on stays enabled, so it can be turned off whatever is selected.
+        let r = ui.add_enabled(!only_texts || split, egui::Button::selectable(split, tl!("Split (click the line)")));
+        if r.on_disabled_hover_text(not_for_texts).clicked() {
             app.map.split_mode = !split;
+        }
+        for (tool, label, hint) in [
+            (rustgis_engine::Tool::CutPolygon, "Cut Polygon", "Draw a line across the selected polygons; double-click to cut them"),
+            (rustgis_engine::Tool::Reshape, "Reshape", "Draw a line across the selected feature's edge; double-click to reshape it"),
+        ] {
+            let on = app.session.tool == tool;
+            let r = ui.add_enabled(!only_texts || on, egui::Button::selectable(on, tl!(label)));
+            if r.on_hover_text(tl!(hint)).on_disabled_hover_text(not_for_texts).clicked() {
+                app.map.cancel_sketch();
+                run(app, "tool.set", json!({"tool": if on { "explore" } else { tool.code() }}));
+            }
+        }
+        let on = app.map.trace_edges;
+        if ui
+            .add(egui::Button::selectable(on, tl!("Trace")))
+            .on_hover_text(tl!("While drawing, click two points on a feature's edge to follow the edge between them"))
+            .clicked()
+        {
+            run(app, "ui.traceEdges", Value::Null);
+        }
+        let on = app.session.tool == rustgis_engine::Tool::EditVertices;
+        let r = ui.add_enabled(!only_texts || on, egui::Button::selectable(on, tl!("Edit Vertices")));
+        if r.on_hover_text(tl!("Drag vertices on the map; click an edge to add one")).on_disabled_hover_text(not_for_texts).clicked() {
+            app.map.cancel_sketch();
+            run(app, "tool.set", json!({"tool": if on { "explore" } else { "editVertices" }}));
         }
     });
 
@@ -176,12 +245,12 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let defaults: serde_json::Map<String, Value> = l
                     .selection
                     .first()
-                    .and_then(|r| l.dataset.features.get(*r))
+                    .and_then(|r| l.dataset.features.row(*r))
                     .map(|f| {
                         l.dataset
                             .fields
                             .iter()
-                            .zip(&f.attrs)
+                            .zip(f.values())
                             .filter(|(_, v)| !v.is_null())
                             .map(|(fd, v)| (fd.name.clone(), v.to_json()))
                             .collect()
@@ -209,7 +278,9 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
         let mut tol = sn.tolerance_px;
-        if ui.add(egui::DragValue::new(&mut tol).range(1.0..=100.0).suffix(" px")).changed() {
+        let resp = ui.add(egui::DragValue::new(&mut tol).update_while_editing(false).range(1.0..=100.0).suffix(" px"));
+        if crate::widgets::changed(&resp) {
+            crate::widgets::one_step_per_press(app, &resp);
             run(app, "edit.snapping", json!({"on": sn.enabled, "tolerancePx": tol}));
         }
     });
@@ -225,13 +296,15 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if ui.radio(mode == "none", tl!("None")).clicked() {
             run(app, "edit.elevation", json!({"mode": "none"}));
         }
-        if ui.radio(mode == "constant", tl!("Constant")).clicked() {
+        let constant = ui.radio(mode == "constant", tl!("Constant")).clicked();
+        ui.add(egui::TextEdit::singleline(&mut app.forms.z).hint_text(tl!("z")).desired_width(60.0));
+        let apply = ui.button(tl!("Apply elevation")).clicked();
+        if constant || apply {
             let t = app.forms.z.clone();
             if let Some(z) = number(app, &t, "Elevation") {
-                run(app, "edit.elevation", json!({"mode": "constant", "z": z}));
+                run(app, "edit.elevation", json!({"mode": "constant", "z": z, "units": units}));
             }
         }
-        ui.add(egui::TextEdit::singleline(&mut app.forms.z).hint_text("z (m)").desired_width(60.0));
         for r in &rasters {
             let on = matches!(&settings.elevation, Elevation::Surface(n) if n == r);
             if ui.radio(on, crate::i18n::fmt("Surface: {layer}", &[("layer", r)])).clicked() {
@@ -239,6 +312,8 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
     });
+
+    ui.weak(tl!("The current elevation stays in effect while you edit inputs. Click Apply elevation to apply the value and units."));
 
     heading(ui, "Ground To Grid");
     ui.horizontal(|ui| {
@@ -261,7 +336,7 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let rules = app.session.map().editing.topology.clone();
     for (i, r) in rules.iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.label(format!("{} · {}", tl!(r.label()), r.layer()));
+            ui.label(crate::i18n::shaped(&format!("{} · {}", tl_raw!(r.label()), r.layer())));
             if ui.small_button("×").clicked() {
                 run(app, "topology.rules", json!({"remove": i}));
             }
@@ -276,10 +351,10 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if app.forms.rule_kind.is_empty() {
             app.forms.rule_kind = "mustNotOverlap".into();
         }
-        combo(ui, "topo_kind", &mut app.forms.rule_kind, &kinds);
-        combo(ui, "topo_layer", &mut app.forms.rule_layer, &feature_layers);
+        combo(ui, "topo_kind", "Rule", &mut app.forms.rule_kind, &kinds);
+        combo(ui, "topo_layer", "Layer", &mut app.forms.rule_layer, &feature_layers);
         if app.forms.rule_kind == "mustBeCoveredBy" {
-            combo(ui, "topo_by", &mut app.forms.rule_by, &feature_layers);
+            combo(ui, "topo_by", "By layer", &mut app.forms.rule_by, &feature_layers);
         }
         if ui.button(tl!("Add Rule")).clicked() {
             let add = json!({"rule": app.forms.rule_kind, "layer": app.forms.rule_layer, "by": app.forms.rule_by});
@@ -297,12 +372,16 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let rows: Vec<String> = e.rows.iter().map(|r| r.to_string()).collect();
                 let text = format!(
                     "{} · {} {}",
-                    tl!(&e.rule),
+                    tl_raw!(&e.rule),
                     e.layer,
                     if rows.is_empty() { String::new() } else { format!("#{}", rows.join(", #")) }
                 );
-                if ui.link(text).on_hover_text(tl!("Zoom to the error")).clicked() {
-                    let _ = app.run("map.goToXY", json!({"lon": e.lon, "lat": e.lat}));
+                if ui.link(crate::i18n::shaped(&text)).on_hover_text(tl!("Zoom to the error")).clicked() {
+                    // An issue at a place that can't be given in longitude/latitude has none
+                    // (NaN): its features are selected, with no zoom.
+                    if e.lon.is_finite() && e.lat.is_finite() {
+                        let _ = app.run("map.goToXY", json!({"lon": e.lon, "lat": e.lat}));
+                    }
                     if let Some(l) = app.session.map().layer_by_name(&e.layer).map(|l| l.id)
                         && !e.rows.is_empty()
                     {
@@ -340,7 +419,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(egui::RichText::new(tl!("Select a feature layer in the Layers pane")).weak());
         return;
     };
-    ui.label(egui::RichText::new(&l.name).font(semibold(13.0)));
+    ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(13.0)));
     let fields: Vec<String> = l.dataset.fields.iter().map(|f| f.name.clone()).collect();
 
     heading(ui, "Domains");
@@ -357,7 +436,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     }
     ui.horizontal(|ui| {
-        combo(ui, "dom_field", &mut app.forms.field, &fields);
+        combo(ui, "dom_field", "Field", &mut app.forms.field, &fields);
         ui.add(egui::TextEdit::singleline(&mut app.forms.min).hint_text("min").desired_width(46.0));
         ui.add(egui::TextEdit::singleline(&mut app.forms.max).hint_text("max").desired_width(46.0));
     });
@@ -400,7 +479,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let ints: Vec<String> =
         l.dataset.fields.iter().filter(|f| f.ty == rustgis_engine::data::FieldType::Integer).map(|f| f.name.clone()).collect();
     ui.horizontal(|ui| {
-        combo(ui, "sub_field", &mut app.forms.subtype_field, &ints);
+        combo(ui, "sub_field", "Field", &mut app.forms.subtype_field, &ints);
         if ui.button(tl!("Set Subtypes")).on_hover_text(tl!("One per line: code=name")).clicked() {
             let subs: Vec<Value> = app
                 .forms
@@ -436,12 +515,15 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.add(egui::TextEdit::singleline(&mut app.forms.rule_name).hint_text(tl!("Rule name")).desired_width(110.0));
         ui.checkbox(&mut app.forms.calc, tl!("Calculation"));
         if app.forms.calc {
-            combo(ui, "rule_field", &mut app.forms.calc_field, &fields);
+            combo(ui, "rule_field", "Field", &mut app.forms.calc_field, &fields);
         }
     });
     ui.horizontal(|ui| {
         let hint = if app.forms.calc { tl!("field * 2, 'text', a + b") } else { tl!("SQL that must be true, e.g. pop > 0") };
-        ui.add(egui::TextEdit::singleline(&mut app.forms.expression).hint_text(hint).desired_width(190.0));
+        // Suggestions from the layer's fields (#1240).
+        let _ = crate::exprcomplete::expr_edit(ui, egui::Id::unique("rule_expression"), &mut app.forms.expression, Some(&l.dataset), |e| {
+            e.hint_text(hint).desired_width(190.0)
+        });
         if ui.button(tl!("Add")).clicked() {
             let kind = if app.forms.calc { "calculation" } else { "constraint" };
             run(
@@ -514,7 +596,11 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for r in &rels {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{}: {}.{} → {}.{}", r.name, r.origin, r.origin_key, r.destination, r.destination_key)).small(),
+                egui::RichText::new(crate::i18n::shaped(&format!(
+                    "{}: {}.{} → {}.{}",
+                    r.name, r.origin, r.origin_key, r.destination, r.destination_key
+                )))
+                .small(),
             );
             if ui.small_button(tl!("Select Related")).clicked() {
                 run(app, "data.related", json!({"name": r.name}));
@@ -529,13 +615,18 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.session.map().layer_by_name(n).map(|l| l.dataset.fields.iter().map(|f| f.name.clone()).collect()).unwrap_or_default()
     };
     let (of, df) = (fields_of(app, &app.forms.rel_origin), fields_of(app, &app.forms.rel_dest));
+    // A row each: two boxes side by side don't fit a narrow pane.
     egui::Grid::new("rel").num_columns(2).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
-        combo(ui, "rel_o", &mut app.forms.rel_origin, &layers);
-        combo(ui, "rel_ok", &mut app.forms.rel_origin_key, &of);
-        ui.end_row();
-        combo(ui, "rel_d", &mut app.forms.rel_dest, &layers);
-        combo(ui, "rel_dk", &mut app.forms.rel_dest_key, &df);
-        ui.end_row();
+        for (id, name, value, options) in [
+            ("rel_o", "Origin", &mut app.forms.rel_origin, &layers),
+            ("rel_ok", "Origin key", &mut app.forms.rel_origin_key, &of),
+            ("rel_d", "Destination", &mut app.forms.rel_dest, &layers),
+            ("rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df),
+        ] {
+            let label = ui.label(tl!(name));
+            combo(ui, id, name, value, options).labelled_by(label.id);
+            ui.end_row();
+        }
     });
     ui.add(egui::TextEdit::singleline(&mut app.forms.rel_name).hint_text(tl!("Relationship name")).desired_width(180.0));
     if ui.button(tl!("Relate")).clicked() {

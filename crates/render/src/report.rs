@@ -47,9 +47,16 @@ pub struct Placed {
     pub lines: Vec<String>,
 }
 
-/// Text width in millimetres.
-fn width_mm(s: &str, pt: f32, bold: bool) -> f64 {
+/// Text width in millimetres at `pt` points, as layouts and reports draw it.
+pub fn width_mm(s: &str, pt: f32, bold: bool) -> f64 {
     text::measure(s, pt, bold) as f64 * 25.4 / 96.0
+}
+
+/// [`width_mm`] in the serif a layout draws a `"font": "serif"` text in (the sans where no serif is
+/// installed): the ink's width, which the line has to hold.
+pub fn serif_width_mm(s: &str, pt: f32, bold: bool) -> f64 {
+    let (lo, hi) = text::styled_extent(s, pt * 1.33, text::Face { bold, italic: false, serif: true, family: None }, 0.0);
+    f64::from((hi - lo).max(0.0)) * 25.4 / 96.0
 }
 
 /// Point size and line height (mm) of each kind of block.
@@ -66,40 +73,105 @@ fn style(b: &Block) -> (f32, bool, f64) {
     }
 }
 
-/// Splits text into lines no wider than `w` millimetres.
-fn wrap(s: &str, w: f64, pt: f32) -> Vec<String> {
+/// Splits text into lines no wider than `w` millimetres at `pt` points: whole words, a word wider
+/// than the line broken across lines.
+pub fn wrap(s: &str, w: f64, pt: f32) -> Vec<String> {
+    wrap_with(s, w, |t| width_mm(t, pt, false))
+}
+
+/// [`wrap`] with the width of a piece of text (in mm) measured by `width`: bold text, or text whose
+/// tokens are filled in only when it is drawn. Every line of the text: its work grows with the
+/// text's length, each word measured on a line no wider than `w`.
+pub fn wrap_with(s: &str, w: f64, width: impl Fn(&str) -> f64) -> Vec<String> {
+    wrap_lines(s, w, width, usize::MAX)
+}
+
+/// [`wrap_with`] that stops once it has `max` lines and one more with text, which tells a caller
+/// the text goes on (a layout text draws 200 and says it is cut past them, #2346): lines with
+/// nothing but spaces (no-break ones too) from `max` on are left out, so the one past it always
+/// has ink. Its measures are bounded by the lines it returns (past `max`, the blank start of a
+/// word is skipped unmeasured), and every word in them is broken to the width.
+pub fn wrap_lines(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usize) -> Vec<String> {
+    let past = |out: &[String]| out.len() > max;
+    let keep = |out: &mut Vec<String>, line: String| {
+        if out.len() < max || line.chars().any(|c| !c.is_whitespace()) {
+            out.push(line);
+        }
+    };
     let mut out = Vec::new();
-    for para in s.lines().take(2000) {
+    'text: for para in s.lines() {
         let mut line = String::new();
-        for word in para.split_whitespace().take(5000) {
-            // A word wider than the line (a long URL…) is broken across lines.
-            let mut word = word.to_string();
-            while width_mm(&word, pt, false) > w && word.chars().count() > 1 {
-                let mut head = String::new();
-                for ch in word.chars() {
-                    if !head.is_empty() && width_mm(&format!("{head}{ch}"), pt, false) > w {
-                        break;
+        for word in words(para) {
+            if past(&out) {
+                break 'text;
+            }
+            // A word wider than the line (a long URL…) is broken across lines: the most of its
+            // characters that fit, found by doubling then halving from its start, so a piece
+            // costs a few measures of about its own length, not of the rest of the word (a long
+            // word in a box narrower than a few letters stays cheap, #2346).
+            let mut word = word;
+            // Past the limit only ink is kept, so a blank start is skipped without measuring it.
+            if out.len() >= max {
+                word = word.trim_start();
+            }
+            while word.chars().nth(1).is_some() && !past(&out) {
+                let prefix = |k: usize| word.char_indices().nth(k).map_or(word, |(i, _)| &word[..i]);
+                let (mut fits, mut probe) = (1, 2);
+                let mut over = loop {
+                    let p = prefix(probe);
+                    if width(p) > w {
+                        break probe;
                     }
-                    head.push(ch);
+                    if p.len() == word.len() {
+                        break 0;
+                    }
+                    (fits, probe) = (probe, probe * 2);
+                };
+                if over == 0 {
+                    break;
+                }
+                while over - fits > 1 {
+                    let mid = (fits + over) / 2;
+                    if width(prefix(mid)) > w {
+                        over = mid;
+                    } else {
+                        fits = mid;
+                    }
                 }
                 if !line.is_empty() {
-                    out.push(std::mem::take(&mut line));
+                    keep(&mut out, std::mem::take(&mut line));
                 }
-                word = word.chars().skip(head.chars().count()).collect();
-                out.push(head);
+                let piece = prefix(fits);
+                keep(&mut out, piece.to_string());
+                word = &word[piece.len()..];
+                if out.len() >= max {
+                    word = word.trim_start();
+                }
             }
-            let word = word.as_str();
+            if word.is_empty() {
+                continue;
+            }
             let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && width_mm(&next, pt, false) > w {
-                out.push(std::mem::take(&mut line));
+            if !line.is_empty() && width(&next) > w {
+                keep(&mut out, std::mem::take(&mut line));
                 line = word.to_string();
             } else {
                 line = next;
             }
         }
-        out.push(line);
+        keep(&mut out, line);
+        if past(&out) {
+            break;
+        }
     }
+    out.truncate(max.saturating_add(1));
     out
+}
+
+/// The words of a line, split at its spaces: a no-break space (U+00A0, U+2007, U+202F) keeps the
+/// words on either side together, as one, so `10 km` or `Fig. 1` written with one stays on a line.
+fn words(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')).filter(|w| !w.is_empty())
 }
 
 /// The size a picture is drawn at, in millimetres, within the content width and height.
@@ -249,22 +321,101 @@ const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 
 
 /// Draws page `n` (0-based) at `dpi`, returning it and its size in millimetres. `layouts` and
 /// `maps` are the project's, for layout pages.
-pub fn draw_page(doc: &Doc, pages: &[Page], n: usize, dpi: f64, layouts: &[Layout], maps: &mut [Map]) -> Option<(Pixmap, f64, f64)> {
-    let page = pages.get(n)?;
+pub fn draw_page(
+    doc: &Doc,
+    pages: &[Page],
+    n: usize,
+    dpi: f64,
+    layouts: &[Layout],
+    maps: &mut [Map],
+) -> Result<(Pixmap, f64, f64), String> {
+    let page = pages.get(n).ok_or("no such report page")?;
     let dpi = if dpi.is_finite() { dpi.clamp(24.0, 600.0) } else { 96.0 };
     if let Page::Layout(li) = page {
-        let l = layouts.get(*li)?;
+        let l = layouts.get(*li).ok_or("no such report layout")?;
         let info = crate::layout::PageInfo { page: n + 1, pages: pages.len(), page_name: String::new() };
         return crate::layout::render(l, maps, dpi, &info).map(|pm| (pm, l.width, l.height));
     }
-    let Page::Flow(items) = page else { return None };
-    let (wmm, hmm) = (doc.width.clamp(10.0, 5000.0), doc.height.clamp(10.0, 5000.0));
+    flow_canvas(doc, pages, n, dpi, false)
+        .map(|(pm, w, h)| (pm.into_pixmap(), w, h))
+        .ok_or_else(|| "the page is too large to draw".to_string())
+}
+
+/// Page `n` as a vector PDF page: a layout's as [`crate::layout::render_drawing`] keeps it, a
+/// flowing page's text, bands and charts as vectors and its pictures as pictures at `dpi`; with
+/// the names of a layout's frames drawn as pictures (see `render_drawing`).
+pub fn pdf_page(
+    doc: &Doc,
+    pages: &[Page],
+    n: usize,
+    dpi: f64,
+    layouts: &[Layout],
+    maps: &mut [Map],
+) -> Result<(crate::pdf::Page, Vec<(u32, String)>), String> {
+    let page = pages.get(n).ok_or("no such report page")?;
+    let dpi = if dpi.is_finite() { dpi.clamp(24.0, 600.0) } else { 96.0 };
+    if let Page::Layout(li) = page {
+        let l = layouts.get(*li).ok_or("no such report layout")?;
+        let info = crate::layout::PageInfo { page: n + 1, pages: pages.len(), page_name: String::new() };
+        return crate::layout::render_drawing(l, maps, dpi, &info)
+            .map(|(d, pictured)| (crate::pdf::Page::drawing(d, l.width, l.height), pictured));
+    }
+    let (pm, w, h) = flow_canvas(doc, pages, n, dpi, true).ok_or("the page is too large to draw")?;
+    pm.into_drawing().map(|d| (crate::pdf::Page::drawing(d, w, h), Vec::new())).ok_or_else(|| "the page is too large to draw".to_string())
+}
+
+/// What drawing page `n` at `dpi` for an export of `format` ("PNG" or "PDF") does to its
+/// resolution (#3463): a layout's page as a layout export says it
+/// ([`crate::layout::page_scale_notice`]), a flowing page when the page budget ([`MAX_PIXELS`])
+/// draws it at a lower dpi than asked. `None` when it is drawn at the resolution asked.
+pub fn page_scale_notice(doc: &Doc, pages: &[Page], n: usize, dpi: f64, layouts: &[Layout], maps: &[Map], format: &str) -> Option<String> {
+    let dpi = if dpi.is_finite() { dpi.clamp(24.0, 600.0) } else { 96.0 };
+    match pages.get(n)? {
+        Page::Layout(li) => crate::layout::page_scale_notice(&crate::layout::anchored_page(layouts.get(*li)?, maps), dpi, format),
+        Page::Flow(_) => {
+            let (wmm, hmm) = flow_size(doc);
+            let k = flow_scale(doc, dpi);
+            let asked = dpi / 25.4;
+            (k < asked * (1.0 - 1e-6)).then(|| {
+                let limits = format!("a page holds at most {:.0} million pixels", MAX_PIXELS / 1e6);
+                let drawn = (k * 25.4).floor();
+                let wanted = dpi.round();
+                if format == "PNG" {
+                    let (w, h) = ((wmm * k).round().max(1.0), (hmm * k).round().max(1.0));
+                    format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
+                } else {
+                    format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
+                }
+            })
+        }
+    }
+}
+
+/// A flowing page's size in millimetres, as it is drawn.
+fn flow_size(doc: &Doc) -> (f64, f64) {
+    (doc.width.clamp(10.0, 5000.0), doc.height.clamp(10.0, 5000.0))
+}
+
+/// The pixels a millimetre a flowing page is drawn at for `dpi`: fewer than asked when the page
+/// would pass [`MAX_PIXELS`].
+fn flow_scale(doc: &Doc, dpi: f64) -> f64 {
+    let (wmm, hmm) = flow_size(doc);
     let mut k = dpi / 25.4; // pixels per millimetre
     let px = wmm * k * hmm * k;
     if px > MAX_PIXELS {
         k *= (MAX_PIXELS / px).sqrt();
     }
-    let mut pm = Pixmap::new((wmm * k).round().max(1.0) as u32, (hmm * k).round().max(1.0) as u32)?;
+    k
+}
+
+/// Flowing page `n` on a canvas `dpi` dots an inch (recording when `record`), and its size in
+/// millimetres; `None` for a layout's page.
+fn flow_canvas(doc: &Doc, pages: &[Page], n: usize, dpi: f64, record: bool) -> Option<(crate::Canvas, f64, f64)> {
+    let Some(Page::Flow(items)) = pages.get(n) else { return None };
+    let (wmm, hmm) = flow_size(doc);
+    let k = flow_scale(doc, dpi);
+    let (pw, ph) = ((wmm * k).round().max(1.0) as u32, (hmm * k).round().max(1.0) as u32);
+    let mut pm = if record { crate::Canvas::recording(pw, ph)? } else { crate::Canvas::new(pw, ph)? };
     pm.fill(tiny_skia::Color::WHITE);
     let content_w = (wmm - 2.0 * MARGIN).max(10.0);
     let content_h = ((hmm - MARGIN - FOOTER).max(MARGIN + 20.0)) - MARGIN;
@@ -449,6 +600,115 @@ mod tests {
         Doc { title: "Cities".into(), width: 215.9, height: 279.4, blocks }
     }
 
+    /// A word wider than the line breaks into pieces that each fit, nothing lost, found in a few
+    /// measures a piece rather than one a character (a hostile 2000-character word stays cheap).
+    #[test]
+    fn a_long_word_breaks_in_few_measures() {
+        let word = "x".repeat(2000);
+        let count = std::cell::Cell::new(0usize);
+        let lines = wrap_with(&word, 40.0, |t| {
+            count.set(count.get() + 1);
+            width_mm(t, 7.0, false)
+        });
+        assert!(lines.len() > 10, "{} lines", lines.len());
+        assert!(lines.iter().all(|l| width_mm(l, 7.0, false) <= 40.0), "every piece fits");
+        assert_eq!(lines.concat(), word, "nothing lost");
+        assert!(count.get() < 20 * lines.len(), "{} measures for {} lines", count.get(), lines.len());
+    }
+
+    /// Every word of a long paragraph is broken to the width, however many (#2346); the lines stop
+    /// one past the limit, which tells the caller the text goes on, whatever ends them.
+    #[test]
+    fn a_long_text_wraps_every_word_and_stops_one_line_past_its_limit() {
+        let fit = |t: &str| width_mm(t, 7.0, false);
+        let words = vec!["word"; 6000].join(" ");
+        let lines = wrap_with(&words, 40.0, fit);
+        assert_eq!(lines.join(" "), words, "every word kept");
+        assert!(lines.iter().all(|l| fit(l) <= 40.0), "and broken to fit");
+        let few = wrap_lines(&words, 40.0, fit, 10);
+        assert_eq!(few, lines[..11], "one line past the limit");
+        let many = vec!["line"; 3000].join("\n");
+        assert_eq!(wrap_with(&many, 40.0, fit).len(), 3000, "with no limit, every line");
+        assert_eq!(wrap_lines(&many, 40.0, fit, 2000).len(), 2001, "past a limit, one line more");
+        let long = "x".repeat(5000);
+        assert_eq!(wrap_lines(&long, 0.5, fit, 10).len(), 11, "or pieces of one word");
+    }
+
+    /// Past its limit the line that tells the text goes on has text: blank lines before it are
+    /// left out, so a caller sees ink there (#2346); blank lines alone past it are dropped.
+    #[test]
+    fn the_line_past_the_limit_has_text() {
+        let fit = |t: &str| width_mm(t, 7.0, false);
+        let text = format!("{}\n\nZ", vec!["a"; 200].join("\n"));
+        let lines = wrap_lines(&text, 40.0, fit, 200);
+        assert_eq!(lines.len(), 201);
+        assert_eq!(lines[199], "a");
+        assert_eq!(lines[200], "Z");
+        let lines = wrap_lines(&format!("{}\n\n\n\nZ", vec!["a"; 199].join("\n")), 40.0, fit, 200);
+        assert_eq!((lines.len(), lines[199].as_str(), lines[200].as_str()), (201, "", "Z"), "blank lines before the limit stay");
+        let lines = wrap_lines(&format!("{}\n\u{a0}\n\u{202f}\u{a0}\nZ", vec!["a"; 200].join("\n")), 40.0, fit, 200);
+        assert_eq!(lines.last().map(String::as_str), Some("Z"), "a line of no-break spaces is blank too");
+        for tail in ["\n", "\n\n\n", "\n\u{a0}"] {
+            let blank = format!("{}{tail}", vec!["a"; 200].join("\n"));
+            assert_eq!(wrap_lines(&blank, 40.0, fit, 200).len(), 200, "nothing with text past it: {tail:?}");
+        }
+    }
+
+    /// A long run of no-break spaces past the limit is skipped, not measured piece by piece,
+    /// whether it starts past the limit or on its last line (#2346).
+    #[test]
+    fn blank_text_past_the_limit_is_not_measured() {
+        let run = "\u{a0}".repeat(1_000_000);
+        for (before, lines) in [(200, 201), (199, 201)] {
+            let measured = std::cell::Cell::new(0usize);
+            let text = format!("{}\n{run}\nZ", vec!["a"; before].join("\n"));
+            let out = wrap_lines(
+                &text,
+                40.0,
+                |t| {
+                    measured.set(measured.get() + t.chars().count());
+                    width_mm(t, 7.0, false)
+                },
+                200,
+            );
+            assert_eq!((out.len(), out.last().map(String::as_str)), (lines, Some("Z")), "{before} lines before the run");
+            assert!(measured.get() < 10_000, "{} letters measured with {before} lines before the run", measured.get());
+        }
+    }
+
+    /// A no-break space keeps its words on one line and is kept (#2346); an ordinary space there
+    /// breaks the line.
+    #[test]
+    fn a_no_break_space_keeps_its_words_together() {
+        let fit = |t: &str| width_mm(t, 7.0, false);
+        let w = fit("population 10");
+        assert_eq!(wrap_with("population 10 km", w, fit), ["population 10", "km"]);
+        assert_eq!(wrap_with("population 10\u{a0}km", w, fit), ["population", "10\u{a0}km"]);
+        assert_eq!(wrap_with("Fig.\u{202f}1 shows", fit("Fig.\u{202f}1 shows"), fit), ["Fig.\u{202f}1 shows"]);
+    }
+
+    /// A long word costs measures of about its own length, not of the rest of the word for each
+    /// piece, even in a box narrower than one of its letters (#2346: a layout text's box can be).
+    #[test]
+    fn a_long_word_in_a_narrow_box_measures_little() {
+        let word = "x".repeat(5000);
+        for w in [0.5, 4.0, 40.0] {
+            let measured = std::cell::Cell::new(0usize);
+            let lines = wrap_lines(
+                &word,
+                w,
+                |t| {
+                    measured.set(measured.get() + t.chars().count());
+                    width_mm(t, 7.0, false)
+                },
+                usize::MAX,
+            );
+            assert_eq!(lines.concat(), word, "nothing lost at {w} mm");
+            assert!(lines.iter().all(|l| l.chars().count() == 1 || width_mm(l, 7.0, false) <= w), "every piece fits at {w} mm");
+            assert!(measured.get() < 20 * word.len(), "{} letters measured at {w} mm", measured.get());
+        }
+    }
+
     #[test]
     fn flows_onto_pages_with_repeated_column_headings() {
         let d = doc(120);
@@ -476,7 +736,7 @@ mod tests {
         let (pm, w, _) = draw_page(&d, &pages, 0, 72.0, &[], &mut []).unwrap();
         assert_eq!(w, 215.9);
         assert!(pm.pixels().iter().any(|p| p.red() < 100), "the page has text");
-        assert!(draw_page(&d, &pages, 10_000, 72.0, &[], &mut []).is_none());
+        assert!(draw_page(&d, &pages, 10_000, 72.0, &[], &mut []).is_err());
     }
 
     #[test]
@@ -486,7 +746,7 @@ mod tests {
         assert!(!pages.is_empty() && pages.len() <= MAX_PAGES);
         let d = Doc { title: "Empty".into(), width: 100.0, height: 100.0, blocks: Vec::new() };
         assert_eq!(paginate(&d).len(), 1);
-        assert!(draw_page(&d, &paginate(&d), 0, 1e9, &[], &mut []).is_some());
+        assert!(draw_page(&d, &paginate(&d), 0, 1e9, &[], &mut []).is_ok());
     }
 
     #[test]

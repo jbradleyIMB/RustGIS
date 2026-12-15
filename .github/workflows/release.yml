@@ -34,16 +34,24 @@ jobs:
             os: ubuntu-22.04-arm
           - name: Windows x64
             os: windows-latest
+          # Snapdragon and other ARM64 PCs (#1143): native, not under x64 emulation. Built for
+          # its target by name: Git Bash on this runner says x86_64, so package.sh would name
+          # (and mark) the packages x64 from `uname -m`.
+          - name: Windows arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
           - name: macOS Apple Silicon
             os: macos-latest
           - name: macOS Intel
             os: macos-15-intel
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Version
         id: version
@@ -65,7 +73,9 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p rustgis -p rustgis-cli
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked -p rustgis -p rustgis-cli ${TARGET:+--target "$TARGET"}
 
       - name: Install packaging tools
         if: runner.os == 'Linux'
@@ -135,7 +145,17 @@ jobs:
           APPLE_API_KEY_PATH: ${{ steps.macsign.outputs.api_key_path }}
           APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
           APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
-        run: packaging/package.sh "$VERSION"
+          TARGET: ${{ matrix.target }}
+        run: |
+          packaging/package.sh "$VERSION" "$TARGET"
+          # A build for a named target is packaged under its architecture, not the shell's.
+          if [ -n "$TARGET" ]; then
+            arch="${TARGET%%-*}"
+            ls dist | grep -q -- "-$arch" || { ls dist; echo "::error::No $arch packages in dist/"; exit 1; }
+            if [ "$arch" != x86_64 ] && ls dist | grep -q -- "-x86_64"; then
+              ls dist; echo "::error::x86_64 packages from a $TARGET build"; exit 1
+            fi
+          fi
 
       - name: Verify macOS signature
         if: runner.os == 'macOS' && steps.macsign.outputs.identity != ''
@@ -179,6 +199,7 @@ jobs:
           function Check($dir, $scope) {
             & "$dir\rustgis-cli.exe" logo "$env:RUNNER_TEMP\logo.png" --size 64
             if ($LASTEXITCODE) { throw "rustgis-cli failed in $dir" }
+            if (-not (Test-Path "$dir\THIRD-PARTY-LICENSES.txt")) { throw "no THIRD-PARTY-LICENSES.txt in $dir" }
             $path = [Environment]::GetEnvironmentVariable('Path', $scope) -split ';'
             if ($path -notcontains $dir.TrimEnd('\') -and $path -notcontains "$($dir.TrimEnd('\'))\") {
               throw "$dir is not on the $scope PATH"
@@ -220,6 +241,7 @@ jobs:
           sudo apt-get install -y ./dist/rustgis_*.deb
           dpkg-deb -f dist/rustgis_*.deb Depends
           rustgis-cli logo "$RUNNER_TEMP/logo.png" --size 64
+          test -s /usr/share/doc/rustgis/THIRD-PARTY-LICENSES.txt
 
       - name: Check the .rpm installs on Fedora
         if: runner.os == 'Linux'
@@ -236,23 +258,85 @@ jobs:
           "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract > /dev/null
           squashfs-root/usr/bin/rustgis-cli logo logo.png --size 64
           test -x squashfs-root/AppRun
+          # The embedded update information points at the .zsync published beside it.
+          "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-updateinformation | tee update.txt
+          grep -q "^gh-releases-zsync|.*|latest|RustGIS-\*-linux-$(uname -m).AppImage.zsync$" update.txt
+          test -s "$GITHUB_WORKSPACE"/dist/*.AppImage.zsync
           # The GUI cannot start on a headless runner: check that its libraries resolve.
           if ldd squashfs-root/usr/bin/rustgis | grep 'not found'; then exit 1; fi
           rm -rf squashfs-root
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rustgis-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
 
-  checksums:
-    name: Checksums
-    needs: build
+  web:
+    name: Web app
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install Trunk
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP/bin" trunk
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build the static app
+        working-directory: apps/rustgis-web
+        run: trunk build --release --locked --public-url ./
+      - name: Add the service worker
+        run: cargo xtask web-pwa dist/web
+      - name: Package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          crate="$(awk '/^\[/ { s = ($0 == "[workspace.package]") } s && /^version *=/ { gsub(/.*= *"|".*/, ""); print; exit }' Cargo.toml)"
+          version="${TAG:-$crate}"
+          version="${version#v}"
+          if [ "$version" != "$crate" ]; then
+            echo "::error::Release tag does not match workspace version $crate."
+            exit 1
+          fi
+          (cd dist/web && zip -r "../RustGIS-$version-web.zip" .)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rustgis-web
+          path: dist/RustGIS-*-web.zip
+          if-no-files-found: error
+
+  # The packages ship THIRD-PARTY-LICENSES.txt as committed: it must match Cargo.lock and the
+  # code and data from other projects listed in xtask/src/notices.rs.
+  notices:
+    name: Third-party notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-about@0.9.2
+      - name: The notices are up to date
+        run: cargo xtask notices --check
+
+  checksums:
+    name: Checksums
+    needs: [build, web, notices]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -261,7 +345,7 @@ jobs:
         working-directory: dist
         run: sha256sum -- * | tee SHA256SUMS
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rustgis-sha256sums
           path: dist/SHA256SUMS
@@ -274,7 +358,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true

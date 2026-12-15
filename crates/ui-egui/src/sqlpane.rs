@@ -3,7 +3,7 @@
 //! Queries run off the frame (a thread); DuckDB is a desktop program, so the web app says so.
 
 // The web app shows the pane's explanation only: what runs queries is the desktop's.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+#![cfg_attr(target_arch = "wasm32", expect(dead_code, unused_imports, reason = "the browser shows the explanation only"))]
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -133,6 +133,16 @@ fn database_text(a: &str) -> String {
     }
 }
 
+/// A database's table names for completion, or none with a warning saying why they couldn't be
+/// read (an unreadable database, a refused thread). They are read once per database, so it is
+/// said once.
+fn names_or_say(session: &mut rustgis_engine::Session, read: Result<Vec<(String, String)>, String>) -> Vec<(String, String)> {
+    read.unwrap_or_else(|e| {
+        session.warn(crate::i18n::fmt("The database's table names for completion couldn't be read: {reason}", &[("reason", &e)]));
+        Vec::new()
+    })
+}
+
 /// Lands queries, Add to Map runs and name lists that finished.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     let st = &mut app.ui.sql;
@@ -158,7 +168,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         && let Some(r) = take(slot)
     {
         st.names_job = None;
-        st.names = r.unwrap_or_default();
+        st.names = names_or_say(&mut app.session, r);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((sql, db, slot)) = &app.ui.sql.adding
@@ -200,7 +210,7 @@ fn run(app: &mut RustGisApp) {
     let slot: Answer<Value> = Slot::default();
     let land = slot.clone();
     let db2 = db.clone();
-    std::thread::spawn(move || {
+    crate::work_off_frame("rustgis-sql-preview", &slot, move || {
         let r = duckdb::preview(&duckdb::Query { sql: &sql, database: db2.as_ref(), crs: None }, PREVIEW_ROWS)
             .map(|p| rustgis_engine::cmd::sql::preview_json(&p))
             .map_err(|e| e.to_string());
@@ -215,7 +225,7 @@ fn run(app: &mut RustGisApp) {
         st.names_for = db_text;
         let slot: Answer<Vec<(String, String)>> = Slot::default();
         let land = slot.clone();
-        std::thread::spawn(move || {
+        crate::work_off_frame("rustgis-sql-names", &slot, move || {
             *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(duckdb::schema_of(&db).map_err(|e| e.to_string()));
         });
         st.names_job = Some(slot);
@@ -242,7 +252,7 @@ fn add_to_map(app: &mut RustGisApp) {
     let slot: Answer<duckdb::Output> = Slot::default();
     let land = slot.clone();
     let sql2 = sql.clone();
-    std::thread::spawn(move || {
+    crate::work_off_frame("rustgis-sql-run", &slot, move || {
         let r = duckdb::run(&duckdb::Query { sql: &sql2, database: db.as_ref(), crs: None }).map_err(|e| e.to_string());
         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
     });
@@ -280,6 +290,16 @@ fn completions(word: &str, names: &[(String, String)]) -> Vec<String> {
     out
 }
 
+/// Whether `events` press Ctrl+Enter (⌘+Enter) to run the query: once a press, not again for each
+/// repeat of a key held down (#845), as the Script pane runs. The Layer Properties pane's Query tab
+/// applies its clause with it too.
+pub(crate) fn run_pressed(events: &[egui::Event]) -> bool {
+    events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.matches_logically(egui::Modifiers::COMMAND))
+    })
+}
+
 /// The word being typed before character `at`: letters, digits, `_` and `.`.
 fn word_before(text: &str, at: usize) -> (usize, String) {
     let chars: Vec<char> = text.chars().take(at).collect();
@@ -303,6 +323,14 @@ fn body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         );
         return;
     }
+    // A phone's apps can't start another program (#1902).
+    if !rustgis_engine::data::RUNS_PROGRAMS {
+        ui.label(
+            RichText::new(tl!("SQL queries run through DuckDB, a program a phone can't run: open this project on a computer to query it."))
+                .weak(),
+        );
+        return;
+    }
     if !app.ui.sql.history_loaded {
         app.ui.sql.history_loaded = true;
         app.ui.sql.history = app
@@ -316,20 +344,22 @@ fn body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     ui.label(RichText::new(tl!("One DuckDB SELECT: DuckDB Spatial's ST_ functions, files and web addresses (read_parquet('…')), and the tables of the database below. Ctrl+Enter runs it.")).small().weak());
     egui::Grid::new("sql_db").num_columns(2).spacing(egui::vec2(8.0, 6.0)).show(ui, |ui| {
-        ui.label(tl!("Database"));
+        let input_label = ui.label(tl!("Database"));
         ui.add(
             egui::TextEdit::singleline(&mut app.ui.sql.database)
                 .hint_text(tl!("none, a .duckdb file, or host=… dbname=… user=…"))
                 .desired_width(f32::INFINITY),
-        );
+        )
+        .labelled_by(input_label.id);
         ui.end_row();
         if database_text(&app.ui.sql.database).starts_with("postgres") || app.ui.sql.database.contains("://") {
-            ui.label(tl!("Password"));
-            ui.add(egui::TextEdit::singleline(&mut app.ui.sql.password).password(true).desired_width(f32::INFINITY));
+            let input_label = ui.label(tl!("Password"));
+            ui.add(egui::TextEdit::singleline(&mut app.ui.sql.password).password(true).desired_width(f32::INFINITY))
+                .labelled_by(input_label.id);
             ui.end_row();
         }
     });
-    let id = egui::Id::new("sql_editor");
+    let id = egui::Id::unique("sql_editor");
     let out = egui::TextEdit::multiline(&mut app.ui.sql.text)
         .id(id)
         .code_editor()
@@ -338,7 +368,7 @@ fn body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         .hint_text("SELECT name, ST_Area(geom) AS area\nFROM read_parquet('https://…/countries.parquet')\nORDER BY area DESC")
         .show(ui);
     let focused = out.response.response.has_focus();
-    let run_key = focused && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+    let run_key = focused && ui.input(|i| run_pressed(&i.events));
     // Completion of the word before the cursor. The offers are kept in the state, so they stay
     // clickable once a button takes the focus from the editor (until the text changes).
     if focused && let Some(range) = out.cursor_range {
@@ -471,6 +501,20 @@ fn history(app: &mut RustGisApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// Names that couldn't be read are said once, and none are kept; names read say nothing.
+    #[test]
+    fn names_that_cant_be_read_are_said_and_names_read_are_not() {
+        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let mark = s.notice_mark();
+        assert!(names_or_say(&mut s, Err("no threads left".into())).is_empty());
+        let said = s.notices_since(mark);
+        assert!(said.len() == 1 && said.iter().all(|n| n.text.contains("couldn't be read: no threads left")), "{said:?}");
+        let mark = s.notice_mark();
+        let names = names_or_say(&mut s, Ok(vec![("main".to_string(), "parcels".to_string())]));
+        assert_eq!(names, vec![("main".to_string(), "parcels".to_string())]);
+        assert!(s.notices_since(mark).is_empty());
+    }
+
     #[test]
     fn secrets_stay_out_of_the_history() {
         assert!(holds_secret("SELECT * FROM read_parquet('https://me:pw@data.example/x.parquet')"));
@@ -495,5 +539,17 @@ mod tests {
         assert_eq!(word_before("x, towns.po FROM", 11), (3, "towns.po".to_string()));
         assert_eq!(database_text(" host=h dbname=d "), "postgres:host=h dbname=d");
         assert_eq!(database_text("a.duckdb"), "a.duckdb");
+    }
+
+    /// Ctrl+Enter runs the query once a press: a key held down sends repeats (egui marks every
+    /// press after the first as one), and those don't run it again (#845).
+    #[test]
+    fn a_held_ctrl_enter_runs_once() {
+        let key = |repeat, modifiers| egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat, modifiers, physical_key: None };
+        assert!(run_pressed(&[key(false, egui::Modifiers::COMMAND)]));
+        assert!(!run_pressed(&[key(true, egui::Modifiers::COMMAND)]), "a repeat");
+        assert!(run_pressed(&[key(true, egui::Modifiers::COMMAND), key(false, egui::Modifiers::COMMAND)]), "a press among repeats");
+        assert!(!run_pressed(&[key(false, egui::Modifiers::NONE)]), "Enter alone breaks the line");
+        assert!(run_pressed(&[key(false, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)]), "Shift aside, as before");
     }
 }

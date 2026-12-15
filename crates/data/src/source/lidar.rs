@@ -1,45 +1,78 @@
 //! LiDAR point clouds (LAS, LAZ, COPC) as a source: an evenly spread sample of the file's points is
 //! read once ([`crate::lidar`]), and views are answered from it, so projects save the file's path
-//! rather than its points.
+//! rather than its points. The original point count is retained so a display sample cannot be
+//! materialized as a complete cloud.
 
 use super::{Batch, FeatureSource, Request, SourceInfo};
 use crate::Result;
+use crate::raster::Crs;
 use crate::{Dataset, Feature, Geometry};
-use rustgis_geom::Extent;
+use rustgis_geom::{Coord, Extent};
 use std::path::Path;
 
 pub struct LidarSource {
     info: SourceInfo,
     features: Vec<Feature>,
+    skipped: usize,
+    /// The system the points are held in, as the file holds them ([`FeatureSource::coord_crs`]).
+    crs: Crs,
+    /// Each point's place in longitude/latitude, in the order of `features`, for a read of a box
+    /// there to test (NaN for one with none, which no box holds); `None` when the points are held
+    /// in longitude/latitude.
+    places: Option<Vec<Coord>>,
 }
 
 impl LidarSource {
+    /// Opens a local cloud for display without presenting its sample as the whole file.
     pub fn open_path(path: &Path, name: &str) -> Result<LidarSource> {
-        let f = std::io::BufReader::new(std::fs::File::open(path)?);
-        Self::from_read(crate::lidar::read(f, name, None)?)
+        Self::open_path_with_crs(path, name, None)
     }
 
+    /// Opens a local cloud with an optional override for its stored coordinates.
+    pub fn open_path_with_crs(path: &Path, name: &str, crs: Option<Crs>) -> Result<LidarSource> {
+        let f = std::io::BufReader::new(crate::provenance::open(path)?);
+        Self::from_read(crate::lidar::read_sample(f, name, crs)?)
+    }
+
+    /// Opens an uploaded cloud for display, retaining the original point count.
     pub fn open_bytes(bytes: &[u8], name: &str) -> Result<LidarSource> {
-        Self::from_read(crate::lidar::read_bytes(bytes, name, None)?)
+        Self::open_bytes_with_crs(bytes, name, None)
     }
 
-    fn from_read((ds, report): (Dataset, crate::ReadReport)) -> Result<LidarSource> {
+    /// Opens an uploaded cloud with an optional override for its stored coordinates.
+    pub fn open_bytes_with_crs(bytes: &[u8], name: &str, crs: Option<Crs>) -> Result<LidarSource> {
+        Self::from_read(crate::lidar::read_sample(std::io::Cursor::new(bytes), name, crs)?)
+    }
+
+    /// Keeps the file count separate from its retained display sample.
+    fn from_read(cloud: crate::lidar::Cloud) -> Result<LidarSource> {
+        let crate::lidar::Cloud { ds, report, count, places } = cloud;
+        let crs = ds.coord_crs();
         let Dataset { name, geometry_type, fields, features, .. } = ds;
-        let extent = features.iter().filter_map(|f| f.geometry.as_ref()).fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
+        // The extent in longitude/latitude, from the places that have one there.
+        let extent = match &places {
+            Some(places) => places.iter().filter(|c| c.is_finite()).fold(Extent::EMPTY, |mut e, c| {
+                e.expand(*c);
+                e
+            }),
+            None => features.rows().filter_map(|f| f.geometry()).fold(Extent::EMPTY, |e, g| e.union(&g.extent())),
+        };
         // The reader's messages start with the layer's name, which the source's notes add.
-        let notes = report.messages.iter().map(|m| m.strip_prefix(&format!("{name}: ")).unwrap_or(m).to_string()).collect();
+        let prefix = format!("{name}: ");
+        let notes = report.messages.into_iter().map(|m| m.map_text(|t| t.strip_prefix(&prefix).map(str::to_string).unwrap_or(t))).collect();
         let info = SourceInfo {
             name,
             format: "LiDAR",
             geometry_type,
             fields,
             extent,
-            count: Some(features.len() as u64),
-            crs: "EPSG:4326".into(),
+            count: Some(count),
+            crs: crs.definition_text(),
             indexed: false,
             notes,
+            zm_dropped: false,
         };
-        Ok(LidarSource { info, features: features.into_vec() })
+        Ok(LidarSource { info, features: features.into_vec(), skipped: report.skipped, crs, places })
     }
 }
 
@@ -48,20 +81,70 @@ impl FeatureSource for LidarSource {
         &self.info
     }
 
+    /// The system of the stored points, including any override.
+    fn coord_crs(&self) -> Crs {
+        self.crs
+    }
+
+    /// Point ids are zero-based file offsets. They are dense when the reader retained every point.
+    fn window_row_order(&self, _: &Batch) -> Option<super::WindowRowOrder> {
+        (self.info.count == Some(self.features.len() as u64)).then_some(super::WindowRowOrder::IdsStartingAt(0))
+    }
+
+    /// A box in the file's own system is tested against the points as they are.
+    fn reads_own_box(&self) -> bool {
+        true
+    }
+
+    /// Points that couldn't be read were already disclosed at open, rather than omitted by
+    /// sampling.
+    fn skipped_at_open(&self) -> usize {
+        self.skipped
+    }
+
+    /// The notes at open count the points kept with no place in longitude/latitude.
+    fn says_unplaced_at_open(&self) -> bool {
+        true
+    }
+
+    /// Answers from retained points; a sample never constitutes a complete source read. A box in
+    /// the file's own system ([`Request::own`]) is tested against the points as they are, else
+    /// the extent against their places in longitude/latitude, which a point with none is outside
+    /// of.
     fn read(&self, req: &Request) -> Result<Batch> {
-        let inside = |f: &&Feature| match (req.extent, &f.geometry) {
+        let own = req.own.filter(|(crs, _)| self.places.is_some() && *crs == self.crs).map(|(_, e)| e);
+        let within = |c: Coord, e: &Extent| c.x >= e.min_x && c.x <= e.max_x && c.y >= e.min_y && c.y <= e.max_y;
+        let inside = |(i, f): &(usize, &Feature)| match (own.as_ref().or(req.extent.as_ref()), &f.geometry) {
             (None, _) => true,
-            (Some(e), Some(Geometry::Point(c))) => c.x >= e.min_x && c.x <= e.max_x && c.y >= e.min_y && c.y <= e.max_y,
-            (Some(e), Some(g)) => e.intersects(&g.extent()),
             (Some(_), None) => false,
+            (Some(e), Some(g)) => match (&self.places, own.is_some(), g) {
+                (Some(places), false, _) => places.get(*i).is_some_and(|c| within(*c, e)),
+                (_, _, Geometry::Point(c)) => within(*c, e),
+                (_, _, g) => e.intersects(&g.extent()),
+            },
         };
         // One pass over the points (references, not copies), then every n-th match past the
         // limit, so the view stays covered evenly.
-        let hits: Vec<&Feature> = self.features.iter().filter(inside).collect();
-        let matched = hits.len();
+        let hits: Vec<&Feature> = self.features.iter().enumerate().filter(inside).map(|(_, f)| f).collect();
+        // A window can only contain points retained in the display sample. Even when every
+        // retained point matches, an oversized or damaged source has not been read whole.
+        // Known conversion skips are accounted for separately in the whole read's report.
+        let count = self.info.count.map(|n| n.saturating_sub(self.skipped as u64));
+        let incomplete = count.is_some_and(|n| n > self.features.len() as u64);
+        let matched = if req.extent.is_none() { count.unwrap_or(hits.len() as u64) } else { hits.len() as u64 };
         let limit = req.limit.max(1);
-        let step = matched.div_ceil(limit).max(1);
+        let step = hits.len().div_ceil(limit).max(1);
         let features: Vec<Feature> = hits.into_iter().step_by(step).take(limit).cloned().collect();
-        Ok(Batch { complete: features.len() == matched, matched: matched as u64, features, skipped: 0 })
+        Ok(Batch {
+            complete: !incomplete && features.len() as u64 == matched,
+            matched,
+            features,
+            skipped: 0,
+            unread_dates: Vec::new(),
+            rounded_dates: Vec::new(),
+            null_text: Vec::new(),
+            notes: Default::default(),
+            not_utf8: Vec::new(),
+        })
     }
 }

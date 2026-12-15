@@ -12,13 +12,34 @@ const MAX_DEPTH: usize = 8;
 
 /// Decodes a WKB geometry. `None` when it is malformed, empty or of an unsupported type.
 pub fn decode(bytes: &[u8]) -> Option<Geometry> {
-    let mut r = Reader { b: bytes, pos: 0 };
-    r.geometry(0).flatten()
+    decode_with_empty(bytes).flatten()
+}
+
+/// Tells an empty geometry from unreadable WKB: `Some(None)` only for a well-formed geometry
+/// with no coordinates at all (an empty point, line, polygon or collection, which has no
+/// location), and `None` for malformed WKB and for a degenerate shape that has coordinates but
+/// can't be used (a one-vertex line, a ring of fewer than three points, a non-finite coordinate,
+/// a collection with no usable member).
+pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
+    match (Reader { b: bytes, pos: 0 }).geometry(0)? {
+        Some(g) => Some(Some(g)),
+        None => Reader { b: bytes, pos: 0 }.empty(0).filter(|empty| *empty).map(|_| None),
+    }
+}
+
+/// Upper bound on a decode's buffers, obtained from the same counts as the decoder without
+/// allocating coordinates. Includes the compound geometry's members and their merge workspace.
+/// A malformed record may allocate the containers it reached before being rejected.
+pub(crate) fn decode_workspace(bytes: &[u8]) -> usize {
+    let mut reader = Reader { b: bytes, pos: 0 };
+    let mut allocated = 0;
+    let _ = reader.measure(0, &mut allocated);
+    allocated
 }
 
 /// Encodes a geometry as ISO WKB (2D, little-endian).
 pub fn encode(g: &Geometry) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(wkb_size(g));
     let head = |out: &mut Vec<u8>, ty: u32| {
         out.push(1);
         out.extend_from_slice(&ty.to_le_bytes());
@@ -64,6 +85,69 @@ pub fn encode(g: &Geometry) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Encodes a geometry only when it fits a single-type ISO WKB column.
+pub fn encode_single(g: &Geometry) -> Option<Vec<u8>> {
+    let (ty, count) = match g {
+        Geometry::Point(_) => return Some(encode(g)),
+        Geometry::MultiPoint(v) if v.len() == 1 => return v.first().map(|c| encode(&Geometry::Point(*c))),
+        Geometry::Line(p) if p.len() == 1 => (2_u32, p.first()?.len()),
+        Geometry::Polygon(p) if p.len() == 1 => (3_u32, p.first()?.len()),
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(wkb_size(g).checked_sub(9)?);
+    out.push(1);
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(count).ok()?.to_le_bytes());
+    match g {
+        Geometry::Line(p) => {
+            for c in p.first()? {
+                out.extend_from_slice(&c.x.to_le_bytes());
+                out.extend_from_slice(&c.y.to_le_bytes());
+            }
+        }
+        Geometry::Polygon(p) => {
+            for r in p.first()? {
+                out.extend_from_slice(&u32::try_from(r.len()).ok()?.to_le_bytes());
+                for c in r {
+                    out.extend_from_slice(&c.x.to_le_bytes());
+                    out.extend_from_slice(&c.y.to_le_bytes());
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Whether a WKB header carries Z or M dimensions.
+pub fn has_zm(bytes: &[u8]) -> bool {
+    let Some(raw) = bytes.get(1..5).and_then(|b| <[u8; 4]>::try_from(b).ok()) else { return false };
+    let ty = match bytes.first() {
+        Some(0) => u32::from_be_bytes(raw),
+        Some(1) => u32::from_le_bytes(raw),
+        _ => return false,
+    };
+    ty & 0xC000_0000 != 0 || (ty & 0x0FFF_FFFF) / 1000 > 0
+}
+
+/// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.
+pub(crate) fn wkb_size(g: &Geometry) -> usize {
+    let ring = |r: &[Coord]| 4 + 16 * r.len();
+    match g {
+        Geometry::Point(_) => 5 + 16,
+        Geometry::MultiPoint(v) => 5 + 4 + v.len() * (5 + 16),
+        Geometry::Line(parts) => 5 + 4 + parts.iter().map(|p| 5 + ring(p)).sum::<usize>(),
+        Geometry::Polygon(polys) => 5 + 4 + polys.iter().map(|p| 5 + 4 + p.iter().map(|r| ring(r)).sum::<usize>()).sum::<usize>(),
+    }
+}
+
+/// One field of a coordinate chunk; `None` when the chunk is too short.
+#[inline]
+fn f64_at(ch: &[u8], off: usize, little: bool) -> Option<f64> {
+    let a: [u8; 8] = ch.get(off..off + 8)?.try_into().ok()?;
+    Some(if little { f64::from_le_bytes(a) } else { f64::from_be_bytes(a) })
 }
 
 struct Reader<'a> {
@@ -130,6 +214,60 @@ impl Reader<'_> {
         (n.checked_mul(min_bytes)? <= self.left()).then_some(n)
     }
 
+    fn measure(&mut self, depth: usize, allocated: &mut usize) -> Option<usize> {
+        use crate::memory::allocation_block as block;
+
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        let mut add = |bytes| *allocated = allocated.saturating_add(block(bytes));
+        match h.ty {
+            1 => {
+                self.pos = self.pos.checked_add(h.dims * 8)?;
+                (self.pos <= self.b.len()).then_some(1)
+            }
+            2 => {
+                self.measure_coords(h, &mut add)?;
+                add(size_of::<Vec<Coord>>());
+                Some(1)
+            }
+            3 => {
+                let rings = self.count(h, 4)?;
+                add(rings.saturating_mul(size_of::<Vec<Coord>>()));
+                for _ in 0..rings {
+                    self.measure_coords(h, &mut add)?;
+                }
+                add(size_of::<Vec<Vec<Coord>>>());
+                Some(1)
+            }
+            4..=7 => {
+                let n = self.count(h, 5)?;
+                // Geometries that happen to be empty need no merge slots. Plan for all members
+                // being usable and include both allocations if the parts array has to grow.
+                let capacity = if n > 1 << 16 { n.next_power_of_two().saturating_mul(2) } else { n };
+                add(capacity.saturating_mul(size_of::<Geometry>()));
+                let mut slots = 0usize;
+                for _ in 0..n {
+                    slots = slots.saturating_add(self.measure(depth + 1, allocated)?);
+                }
+                // The largest possible slot is a polygon or line's Vec. A geometric resize
+                // may hold the old and new vector at once while the parts are still live.
+                *allocated = allocated.saturating_add(block(slots.saturating_mul(size_of::<Vec<Coord>>()).saturating_mul(3)));
+                Some(slots)
+            }
+            _ => None,
+        }
+    }
+
+    fn measure_coords(&mut self, h: Head, add: &mut impl FnMut(usize)) -> Option<()> {
+        let stride = h.dims * 8;
+        let n = self.count(h, stride)?;
+        self.pos += n * stride;
+        add(n.saturating_mul(size_of::<Coord>()));
+        Some(())
+    }
+
     fn coord(&mut self, h: Head) -> Option<Coord> {
         let x = self.f64(h.little)?;
         let y = self.f64(h.little)?;
@@ -141,11 +279,16 @@ impl Reader<'_> {
 
     /// A coordinate sequence, and whether every coordinate is finite. `None` when malformed.
     fn coords(&mut self, h: Head) -> Option<(Vec<Coord>, bool)> {
-        let n = self.count(h, h.dims * 8)?;
+        let stride = h.dims * 8;
+        let n = self.count(h, stride)?;
+        let end = self.pos + n * stride;
+        let run = self.b.get(self.pos..end)?;
+        self.pos = end;
         let mut v = Vec::with_capacity(n);
         let mut finite = true;
-        for _ in 0..n {
-            let c = self.coord(h)?;
+        // The run is bounds-checked once; each chunk is exactly one coordinate.
+        for ch in run.chunks_exact(stride) {
+            let c = Coord::new(f64_at(ch, 0, h.little)?, f64_at(ch, 8, h.little)?);
             finite &= c.is_finite();
             v.push(c);
         }
@@ -170,6 +313,48 @@ impl Reader<'_> {
             }
         }
         Some((exterior_ok && !rings.is_empty()).then_some(rings))
+    }
+
+    /// Whether the next geometry holds no coordinates: an empty point (NaN, NaN), a line or
+    /// rings without points, or a collection whose members are all empty. `None` when malformed.
+    fn empty(&mut self, depth: usize) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        match h.ty {
+            1 => {
+                let c = self.coord(h)?;
+                Some(c.x.is_nan() && c.y.is_nan())
+            }
+            2 => Some(self.skip_coords(h)? == 0),
+            3 => {
+                let rings = self.count(h, 4)?;
+                let mut points = 0usize;
+                for _ in 0..rings {
+                    points = points.saturating_add(self.skip_coords(h)?);
+                }
+                Some(points == 0)
+            }
+            4..=7 => {
+                let n = self.count(h, 5)?;
+                let mut all = true;
+                // Every member is read, so a malformed one later still makes it malformed.
+                for _ in 0..n {
+                    all &= self.empty(depth + 1)?;
+                }
+                Some(all)
+            }
+            _ => None,
+        }
+    }
+
+    /// Passes over a coordinate sequence, giving how many coordinates it held.
+    fn skip_coords(&mut self, h: Head) -> Option<usize> {
+        let stride = h.dims * 8;
+        let n = self.count(h, stride)?;
+        self.pos = self.pos.checked_add(n.checked_mul(stride)?)?;
+        (self.pos <= self.b.len()).then_some(n)
     }
 
     /// The next geometry: `None` when malformed (where the bytes after it start is unknown),
@@ -209,7 +394,14 @@ impl Reader<'_> {
 
 /// Merges the members of a multi-geometry or collection into one geometry of the first member's
 /// kind; members of other kinds are dropped.
-fn merge(parts: Vec<Geometry>) -> Option<Geometry> {
+fn merge(mut parts: Vec<Geometry>) -> Option<Geometry> {
+    if parts.len() == 1 {
+        // A lone member needs no regrouping; a one-point multipoint still collapses.
+        return match parts.pop()? {
+            Geometry::MultiPoint(v) if v.len() == 1 => v.first().copied().map(Geometry::Point),
+            g => Some(g),
+        };
+    }
     let first = parts.first()?.kind();
     let mut points = Vec::new();
     let mut lines = Vec::new();
@@ -241,13 +433,73 @@ mod tests {
     }
 
     #[test]
+    fn empty_geometry_is_told_from_a_degenerate_one() {
+        let line = |points: &[(f64, f64)]| encode(&Geometry::Line(vec![points.iter().map(|&(x, y)| Coord::new(x, y)).collect()]));
+        let nan = f64::NAN;
+        // No coordinates: no location.
+        assert_eq!(decode_with_empty(&line(&[])), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(nan, nan)))), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![]))), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::MultiPoint(vec![]))), Some(None));
+        // Coordinates that make no shape: unreadable.
+        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0)])), None);
+        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0), (nan, 2.0)])), None);
+        assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(1.0, nan)))), None);
+        let thin = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)];
+        assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![vec![thin]]))), None);
+        assert!(decode_with_empty(&line(&[(1.0, 1.0), (2.0, 2.0)])).is_some_and(|g| g.is_some()));
+    }
+
+    #[test]
+    fn single_columns_keep_their_type_and_reject_multiple_parts() {
+        let line = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)];
+        for (g, ty) in [(Geometry::Point(Coord::new(2.0, 3.0)), 1_u32), (Geometry::Line(vec![line.clone()]), 2), (square(), 3)] {
+            let bytes = encode_single(&g).unwrap();
+            assert_eq!(bytes.get(1..5), Some(ty.to_le_bytes().as_slice()));
+            assert_eq!(decode(&bytes), Some(g));
+        }
+        let point = Coord::new(2.0, 3.0);
+        assert_eq!(encode_single(&Geometry::MultiPoint(vec![point])), Some(encode(&Geometry::Point(point))));
+        assert_eq!(encode_single(&Geometry::MultiPoint(vec![point, point])), None);
+        assert_eq!(encode_single(&Geometry::Line(vec![line.clone(), line])), None);
+        assert_eq!(encode_single(&Geometry::Polygon(vec![vec![], vec![]])), None);
+    }
+
+    #[test]
+    fn dimension_headers_detect_iso_and_ewkb_in_both_byte_orders() {
+        for (ty, expected) in
+            [(1_u32, false), (1002, true), (2003, true), (3001, true), (0x8000_0001, true), (0x4000_0001, true), (0x2000_0001, false)]
+        {
+            for little in [false, true] {
+                let mut bytes = vec![u8::from(little)];
+                bytes.extend_from_slice(&if little { ty.to_le_bytes() } else { ty.to_be_bytes() });
+                assert_eq!(has_zm(&bytes), expected);
+                for n in 0..5 {
+                    assert!(!has_zm(&bytes[..n]));
+                }
+            }
+        }
+        assert!(!has_zm(&[7, 255, 255, 255, 255]));
+    }
+
+    #[test]
     fn round_trips() {
         for g in [
             Geometry::Point(Coord::new(1.5, -2.0)),
             Geometry::MultiPoint(vec![Coord::new(1.0, 2.0), Coord::new(3.0, 4.0)]),
             Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]),
+            Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)], vec![Coord::new(2.0, 2.0), Coord::new(3.0, 3.0)]]),
             square(),
+            Geometry::Polygon(vec![vec![
+                vec![Coord::new(0.0, 0.0), Coord::new(9.0, 0.0), Coord::new(9.0, 9.0), Coord::new(0.0, 0.0)],
+                vec![Coord::new(1.0, 1.0), Coord::new(2.0, 1.0), Coord::new(2.0, 2.0), Coord::new(1.0, 1.0)],
+            ]]),
+            Geometry::Polygon(vec![
+                vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)]],
+                vec![vec![Coord::new(5.0, 5.0), Coord::new(6.0, 5.0), Coord::new(6.0, 6.0), Coord::new(5.0, 5.0)]],
+            ]),
         ] {
+            assert_eq!(encode(&g).len(), wkb_size(&g));
             assert_eq!(decode(&encode(&g)), Some(g));
         }
     }

@@ -9,23 +9,38 @@ description = "RustGIS L1: feature model, attribute values, vector I/O (GeoJSON,
 workspace = true
 
 [dependencies]
+hayro = { workspace = true, optional = true }
+hayro-font = { workspace = true, optional = true }
 rustgis-geom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+schemars = { workspace = true, optional = true }
 thiserror = { workspace = true }
 csv = { workspace = true }
+# Streaming gzip text imports; use the pure-Rust backend in the browser too.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 shapefile = { workspace = true }
+encoding_rs = { workspace = true }
+# Coordinate column names compared in one Unicode form (NFC), whatever form a file saved them in.
+unicode-normalization = "0.1"
 # Zstandard, the usual compression of COGs, is C code that compiles to WebAssembly with clang
 # (on the CI runners), so the browser decodes it too.
 tiff = { workspace = true, features = ["zstd"] }
-proj4rs = { workspace = true }
-crs-definitions = { workspace = true }
+weezl.workspace = true
+terrio-crs = { workspace = true }
 miniz_oxide = { workspace = true }
 roxmltree = { workspace = true }
+quick-xml = { workspace = true }
 # zstd, the usual compression of GeoParquet, compiles to WebAssembly like the GeoTIFF one above.
 parquet = { workspace = true, features = ["zstd"] }
+url = { workspace = true }
 bytes = { workspace = true }
 flatgeobuf = { workspace = true }
+# Polygon union: a multipatch's footprint (File Geodatabase).
+geo = { workspace = true }
+# Not 9.2.0: of 8,674 random groups it wrote invalid polygons for 5 (one of valid input), and 9.2.1
+# for none.
+i_overlay9 = { package = "i_overlay", version = "9.2.1" }
 geozero = { workspace = true }
 calamine = { workspace = true }
 # LAZ (compressed LiDAR) point clouds.
@@ -35,21 +50,84 @@ image = { workspace = true, features = ["jpeg"] }
 # Geotagged photos keep a thumbnail as a data: address.
 base64 = { workspace = true }
 lz4_flex = { workspace = true }
+# FFTs for texture shading (#3146): pure Rust, MIT or Apache-2.0, builds for wasm32.
+rustfft = "6.4"
 ruzstd = { workspace = true }
+lerc-reader = { workspace = true }
+lerc-core = { workspace = true }
+# A fast seeded hash for the dictionaries a read builds its text columns with (`columns`).
+foldhash = "0.2"
+
+# A Shapefile's `.dbf` header holds the day it was written, which `dbase` reads from `time`'s
+# clock. Without this feature that clock is std's, which panics in the browser, so a Shapefile
+# export stopped the web app (opengeos/GeoLibre#3648); with it, the clock is JavaScript's.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+time = { version = "0.3", default-features = false, features = ["wasm-bindgen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusqlite = { workspace = true }
 postgres = { workspace = true }
 tokio-postgres-rustls = { workspace = true }
+mysql = { workspace = true }
+tiberius = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures-core = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
+# Native web clients verify servers with the system's trust (see `http`).
+# Hashes a source's files, to tell whether they changed since a layer was read (`sync`).
+sha2 = { workspace = true }
+# Identifies accidental changes to the saved project used for desktop recovery.
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash3_128"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+# Private temporary workspaces for downloaded JPEG 2000 conversion through GDAL.
+tempfile = "3"
+# The computer's physical memory, for the limits that scale with it (`memory`, #1291 step 2).
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+# ArcGIS packages (.ppkx, .mpkx, .lpkx) are 7z archives, unpacked beside the package (#4159).
+# Decoding only: LZMA, LZMA2 and the BCJ filters; no encryption and no other codecs.
+sevenz-rust2 = { version = "0.28", default-features = false }
+
+# Whether a Linux or BSD system has any CA certificates (see `http`); the platform verifier reads
+# the same.
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+rustls-native-certs = "0.8"
+
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+# Safe effective-UID and no-follow operations for private Shapefile index caches.
+rustix = { version = "1.1", features = ["process", "fs"] }
+
+[features]
+# PDF pages read as rasters, GeoPDFs placed by their coordinates (#2336): the desktop, command line
+# and Python apps turn it on; the browser and phone apps leave it off, where it would add megabytes
+# for a format seldom opened there. An app built on the engine may turn it on anywhere.
+pdf = ["dep:hayro", "dep:hayro-font"]
+# The JSON Schema of the saved types (`cargo xtask schema`).
+schema = ["dep:schemars", "rustgis-geom/schema"]
+# Tests only (each package turns it on in its dev-dependencies): a layer's rows as a slice of
+# `Feature`s, built on first use and held beside the columns until the next change, for tests
+# written before the rows became columns (#2431). Programs never build it.
+row-slice = []
+# Marks direct uses of the row vector and of `Feature`'s fields as deprecated, so that
+# `cargo xtask rows` can count them outside this crate (#2431). Nothing else turns it on.
+count-row-uses = []
 
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { path = ".", features = ["row-slice"] }
 # Writing sample GeoParquet files.
 parquet = { workspace = true, features = ["arrow"] }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+proptest = { workspace = true }
+# Writing LERC blobs with masks, band sets and padded strips that GDAL never writes.
+lerc-writer = "0.5"
+# Building FlatGeobuf geometries no writer makes (the version flatgeobuf uses).
+flatbuffers = "25.12"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Writing the 7z packages the unpack tests read (#4159).
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
 # Writing Zstandard-compressed GeoTIFFs.
 zstd = { workspace = true }

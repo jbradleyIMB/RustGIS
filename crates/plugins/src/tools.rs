@@ -31,6 +31,7 @@ pub fn register() {
 /// Rebuilds the tool list the next time it's needed (a plugin was loaded, removed or toggled).
 pub(crate) fn reload() {
     rustgis_analysis::reload_external_of(SOURCE);
+    let _ = rustgis_analysis::external_tools_of(SOURCE);
 }
 
 /// A `'static` copy of `s`, shared, so reloading the list doesn't leak another copy of every
@@ -62,7 +63,8 @@ fn kind(decl: &crate::manifest::ParamDecl) -> ParamKind {
             ParamKind::Choice(Box::leak(choices.into_boxed_slice()))
         }
         "bool" => ParamKind::Bool,
-        "file" => ParamKind::Path,
+        // To the engine all three name something on disk: a run with one needs file access.
+        "file" | "folder" => ParamKind::Path,
         _ => ParamKind::Text,
     }
 }
@@ -85,7 +87,8 @@ fn params_of(sha256: &str, t: &crate::manifest::ToolDecl) -> &'static [ParamSpec
             label: leak(d.label.as_str()),
             kind: kind(d),
             required: d.required,
-            default: d.default.as_ref().map(|v| leak(v.to_string())).unwrap_or(""),
+            // A `save` default only names the picker's file: no run writes a file nobody chose.
+            default: d.default.as_ref().filter(|_| d.mode != crate::manifest::FileMode::Save).map(|v| leak(v.to_string())).unwrap_or(""),
             help: leak(d.help.as_str()),
         })
         .collect();
@@ -94,6 +97,29 @@ fn params_of(sha256: &str, t: &crate::manifest::ToolDecl) -> &'static [ParamSpec
         m.get_or_insert_with(Default::default).insert(key, made);
     }
     made
+}
+
+/// Verifies that a separately captured analysis specification belongs to this exact load's
+/// manifest. The interned parameter owner is shared with registry publication and preparation;
+/// no policy layer reconstructs defaults or accepts an id/hash as schema equality.
+pub fn matches_pinned(plugin: &Arc<crate::Plugin>, spec: &ToolSpec) -> Result<(), String> {
+    if !crate::is_current(plugin) {
+        return Err("the plugin was disabled, updated or removed before its schema was pinned".into());
+    }
+    let (owner, id) = crate::split_id(spec.id).ok_or("not a plugin tool id")?;
+    if owner != plugin.manifest.id {
+        return Err("the tool belongs to another plugin".into());
+    }
+    let decl = plugin.manifest.tools.iter().find(|t| t.id == id).ok_or("the pinned plugin has no such tool")?;
+    let toolbox = if decl.toolbox.trim().is_empty() { &plugin.manifest.name } else { &decl.toolbox };
+    if spec.name != decl.name
+        || spec.summary != decl.summary
+        || spec.toolbox != format!("Plugins › {toolbox}")
+        || !std::ptr::eq(spec.params, params_of(&plugin.sha256, decl))
+    {
+        return Err("the plugin tool's schema or display metadata changed before it was pinned".into());
+    }
+    Ok(())
 }
 
 fn specs() -> Vec<ToolSpec> {
@@ -162,27 +188,52 @@ impl Host for Messages<'_> {
         }
     }
     fn cancelled(&self) -> bool {
-        self.control.is_cancelled()
+        // An analysis caller carries its cancellation through the existing data progress probe.
+        self.control.is_cancelled() || rustgis_data::progress::check().is_err()
     }
 }
 
-/// The layer `name` as a GeoJSON FeatureCollection: its selected features when it has a
-/// selection (tools honour a selection like the built-in ones do).
-fn layer_geojson(inputs: &dyn Inputs, name: &str) -> Result<Value, String> {
+/// Keep each requested spelling in the request, but count the resolved dataset only once.
+#[derive(Default)]
+struct InputFields {
+    counted: HashSet<*const rustgis_data::Dataset>,
+    changes: rustgis_data::io::FieldRenames,
+}
+
+/// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
+/// features when it has a selection (tools honour a selection like the built-in ones do).
+fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputFields) -> Result<Value, String> {
+    // A raster's layer holds no features: given, it would reach the tool as an empty collection.
+    if inputs.is_raster(name) {
+        return Err(format!("'{name}' is a raster layer, and '{key}' doesn't take rasters"));
+    }
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     let sel = inputs.selection(name);
+    // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in.
+    let mut encode = |sent: &rustgis_data::Dataset| {
+        if !sent.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
+            fields.changes.add_geojson(sent);
+        }
+        Ok(rustgis_data::io::to_geojson(&*sent.in_lonlat()?))
+    };
     if sel.is_empty() {
-        return Ok(rustgis_data::io::to_geojson(ds));
+        return encode(ds);
     }
     let sub = rustgis_data::Dataset {
         name: ds.name.clone(),
         geometry_type: ds.geometry_type,
         fields: ds.fields.clone(),
-        features: sel.iter().filter_map(|&i| ds.features.get(i).cloned()).collect(),
+        features: sel.iter().filter_map(|&i| ds.features.row(i).map(|f| f.to_feature())).collect(),
         source: None,
+        dbf_encoding: None,
+        crs: None,
+        crs_incomplete: false,
+        zm_dropped: false,
         windowed: false,
+        held_in: ds.held_in,
+        shown_in: None,
     };
-    Ok(rustgis_data::io::to_geojson(&sub))
+    encode(&sub)
 }
 
 fn run(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, String> {
@@ -195,11 +246,15 @@ pub struct Job {
     pub(crate) plugin: Arc<Plugin>,
     pub(crate) name: String,
     pub(crate) request: Value,
+    pub(crate) input_renames: Option<rustgis_data::loss::LossMessage>,
 }
 
 impl Job {
     /// Runs the tool (blocking until it ends), and reads what it returns.
     pub fn run(&self, control: &Control) -> Result<ToolResult, String> {
+        if !crate::is_current(&self.plugin) {
+            return Err(format!("{} changed or was disabled since this run was prepared", self.plugin.manifest.name));
+        }
         let mut log = Messages { lines: Vec::new(), control };
         let reply = crate::call(&self.plugin, &mut log, &self.request, true);
         // A WebAssembly tool isn't stopped by a cancel; what it returns then is dropped.
@@ -208,6 +263,7 @@ impl Job {
         }
         let reply = reply.map_err(|e| format!("{}: {e}", self.name))?;
         let mut result = output(&reply, &self.name)?;
+        result.losses.extend(self.input_renames.clone());
         log.lines.append(&mut result.messages);
         result.messages = log.lines;
         Ok(result)
@@ -224,26 +280,60 @@ impl Job {
 pub fn prepare(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let (pid, tid) = split_id(spec.id).ok_or("not a plugin tool")?;
     let plugin = crate::get(pid).filter(|p| p.enabled).ok_or_else(|| format!("the plugin '{pid}' isn't loaded"))?;
+    prepare_pinned(&plugin, tid, inputs, params)
+}
+
+/// Prepares the tool from this exact plugin load's manifest, without substituting a newly
+/// loaded plugin with the same id. Callers pass parameters resolved against the pinned
+/// schema. A stale load is refused before layers or file parameters are read.
+pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
+    if !plugin.enabled {
+        return Err(format!("the plugin '{}' is disabled", plugin.manifest.id));
+    }
+    if !crate::is_current(plugin) {
+        return Err(format!("{} was updated or removed since this run was approved", plugin.manifest.name));
+    }
     let decl = plugin.manifest.tools.iter().find(|t| t.id == tid).ok_or_else(|| format!("{} has no tool '{tid}'", plugin.manifest.name))?;
     let mut layers = Map::new();
+    let mut fields = InputFields::default();
     for p in decl.params.iter().filter(|p| is_layer_kind(&p.kind)) {
         if let Some(name) = params.get(&p.name).and_then(Value::as_str).filter(|n| !n.is_empty())
             && !layers.contains_key(name)
         {
-            layers.insert(name.to_string(), layer_geojson(inputs, name)?);
+            layers.insert(name.to_string(), layer_geojson(inputs, &p.name, name, &mut fields)?);
         }
     }
     let request = request(decl, params, layers)?;
-    Ok(Job { name: decl.name.clone(), plugin, request })
+    let input_renames =
+        fields.changes.geojson_note(&decl.name).and_then(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text }));
+    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_renames })
 }
 
 /// The request running the tool `decl`: its parameters and layers, and its files beside them
-/// (`files`, by parameter), the parameters keeping only the files' names.
+/// (`files`, by parameter), the parameters keeping only the files' names. A `folder` parameter,
+/// and a `file` one in `path` or `save` mode, keeps the full path instead, and nothing is read.
 pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: Map<String, Value>) -> Result<Value, String> {
     let mut params = params.clone();
     let mut files = Map::new();
-    for p in decl.params.iter().filter(|p| p.kind == "file") {
-        let Some(v) = params.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
+    for p in decl.params.iter().filter(|p| matches!(p.kind.as_str(), "file" | "folder")) {
+        // A path empty or only spaces names nothing, as a command's dialog fields
+        // ([`command_paths`]). Any other is taken as given: spaces may start or end a file's name,
+        // and the checks on files to write (`map_inputs`) saw it as given.
+        if let Some(o) = params.as_object_mut().filter(|o| o.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())) {
+            o.remove(&p.name);
+            continue;
+        }
+        let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
+        let want = match p.mode {
+            _ if p.kind == "folder" => Some(Want::Folder),
+            crate::manifest::FileMode::Path => Some(Want::File),
+            crate::manifest::FileMode::Save => Some(Want::NewFile),
+            crate::manifest::FileMode::Contents => None,
+        };
+        if let Some(want) = want {
+            params[&p.name] = Value::String(full_path(v, want).map_err(|e| format!("{}: {e}", p.label))?);
+            continue;
+        }
         let file = file_input(v).map_err(|e| format!("{}: {e}", p.label))?;
         params[&p.name] = file["name"].clone();
         files.insert(p.name.clone(), file);
@@ -254,6 +344,28 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
         request["files"] = Value::Object(files);
     }
     Ok(request)
+}
+
+/// A command's `params` with the full path of each `folder` field and each `file` field in `save`
+/// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
+/// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
+/// path empty or only spaces is taken out, as the dialog sends none; any other is taken as given,
+/// as spaces may start or end a file's name. A field left out or `null` is left as it is; an error
+/// names the field by its label, in the interface language (#3382).
+pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
+    let mut params = params.clone();
+    let Some(given) = params.as_object_mut() else { return Ok(params) };
+    for p in form.iter().filter(|p| p.kind == "folder" || (p.kind == "file" && p.mode == crate::manifest::FileMode::Save)) {
+        if given.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+            given.remove(&p.name);
+            continue;
+        }
+        let Some(v) = given.get(&p.name).filter(|v| !v.is_null()) else { continue };
+        let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
+        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
+        given.insert(p.name.clone(), Value::String(full));
+    }
+    Ok(params)
 }
 
 /// What a `file` parameter's value names, as `{"name", "data"}` with the contents in base64. The
@@ -277,6 +389,58 @@ fn file_input(v: &Value) -> Result<Value, String> {
     let path = v.as_str().ok_or("give a file path")?;
     let bytes = read_file(path)?;
     Ok(json!({"name": base_name(path), "data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+}
+
+/// What a path parameter must name.
+#[derive(Clone, Copy)]
+enum Want {
+    File,
+    Folder,
+    /// A file to write: its folder must be there, and it needn't be.
+    NewFile,
+}
+
+/// The full path a parameter names, checked against `want`; nothing is read. A relative path is
+/// made full here, as the plugin's program runs in its own folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn full_path(v: &Value, want: Want) -> Result<String, String> {
+    let path = v.as_str().ok_or(match want {
+        Want::Folder => "give a folder path",
+        _ => "give a file path",
+    })?;
+    if path.contains('\0') {
+        return Err("a path can't hold a NUL character".into());
+    }
+    let full = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
+    let found = std::fs::metadata(&full);
+    match (want, found) {
+        // An input must be there; why it can't be looked at is said as the system says it.
+        (Want::File | Want::Folder, Err(e)) => return Err(format!("{path}: {e}")),
+        (Want::File, Ok(m)) if !m.is_file() => return Err(format!("{path} is not a file")),
+        (Want::Folder, Ok(m)) if !m.is_dir() => return Err(format!("{path} is not a folder")),
+        (Want::NewFile, found) => {
+            // `absolute` keeps a trailing separator, which names a folder.
+            if path.ends_with(std::path::is_separator) || found.as_ref().is_ok_and(|m| !m.is_file()) {
+                return Err(format!("{path} is not a file"));
+            }
+            // A link to a file that isn't there would write that file, under another name than
+            // the one given, which the checks for files named twice or read can't see.
+            if found.is_err() && std::fs::symlink_metadata(&full).is_ok() {
+                return Err(format!("{path} is a link to a file that isn't there"));
+            }
+            if !full.parent().is_some_and(std::path::Path::is_dir) {
+                return Err(format!("{path}: its folder doesn't exist"));
+            }
+        }
+        _ => {}
+    }
+    full.into_os_string().into_string().map_err(|_| format!("{path}: the path isn't valid Unicode"))
+}
+
+/// Process plugins, the only ones with path parameters, don't run in the browser.
+#[cfg(target_arch = "wasm32")]
+fn full_path(_: &Value, _: Want) -> Result<String, String> {
+    Err("the browser has no file paths to give a plugin".into())
 }
 
 /// Whether `s` is standard, padded base64 (checked without decoding it).
@@ -316,31 +480,66 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Err(format!("{path}: the browser can't read a file by its path; pick it with Browse"))
 }
 
-/// The extensions a plugin tool's `file` parameter offers in the file picker (empty for any
-/// file, and for a parameter that isn't a plugin's file).
-pub fn file_extensions(tool: &str, param: &str) -> Vec<String> {
-    let Some((pid, tid)) = split_id(tool) else { return Vec::new() };
-    crate::get(pid)
-        .and_then(|p| p.manifest.tools.iter().find(|t| t.id == tid)?.params.iter().find(|p| p.name == param && p.kind == "file").cloned())
-        .map(|p| p.extensions)
-        .unwrap_or_default()
+/// A plugin tool's `file` or `folder` parameter, which says what picker to open (none for a
+/// parameter that isn't a plugin's).
+pub fn path_param(tool: &str, param: &str) -> Option<crate::manifest::ParamDecl> {
+    let (pid, tid) = split_id(tool)?;
+    let plugin = crate::get(pid)?;
+    let decl = plugin.manifest.tools.iter().find(|t| t.id == tid)?;
+    decl.params.iter().find(|p| p.name == param && matches!(p.kind.as_str(), "file" | "folder")).cloned()
 }
 
 /// Reads a dataset a tool returned: `{"name": "...", "geojson": {FeatureCollection}}`.
-fn dataset(v: &Value, fallback: &str) -> Result<rustgis_data::Dataset, String> {
+fn dataset(v: &Value, fallback: &str) -> Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String> {
     let name = v.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(fallback);
     let gj = v.get("geojson").ok_or_else(|| format!("{name}: an output has no 'geojson'"))?;
     if gj.get("features").and_then(Value::as_array).is_some_and(|f| f.len() > MAX_FEATURES) {
         return Err(format!("{name}: too many features"));
     }
-    let (ds, _) = rustgis_data::io::read_geojson(&gj.to_string(), name).map_err(|e| format!("{name}: {e}"))?;
-    Ok(ds)
+    rustgis_data::io::read_geojson(&gj.to_string(), name).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Formats a group of notices collected across one or more outputs (identified by output index)
+/// into a single notice with output count, names, and distinct details.
+fn format_grouped_notice(tool: &str, entries: &[(usize, String, String)]) -> String {
+    const SHOWN: usize = 3;
+    if let [(_, name, detail)] = entries {
+        return format!("{name}: {detail}");
+    }
+    let mut outputs: Vec<(usize, &str)> = Vec::new();
+    for (idx, name, _) in entries {
+        if !outputs.iter().any(|(seen, _)| seen == idx) {
+            outputs.push((*idx, name.as_str()));
+        }
+    }
+    let mut details: Vec<&str> = Vec::new();
+    for (_, _, d) in entries {
+        if !details.contains(&d.as_str()) {
+            details.push(d.as_str());
+        }
+    }
+    let detail_text = if details.len() <= SHOWN {
+        details.join("; ")
+    } else {
+        format!("{}; and {} more", details[..SHOWN].join("; "), details.len() - SHOWN)
+    };
+    if let [(_, only)] = outputs.as_slice() {
+        format!("{only}: {} notices: {detail_text}", entries.len())
+    } else {
+        let listed = if outputs.len() <= SHOWN {
+            outputs.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
+        } else {
+            let first = outputs[..SHOWN].iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", ");
+            format!("{first}, and {} more", outputs.len() - SHOWN)
+        };
+        format!("{tool}: {} outputs ({listed}): {detail_text}", outputs.len())
+    }
 }
 
 /// Turns a tool's reply into a result: new `layers` and `tables`, or a `selection`
 /// (`{"layer": name, "rows": [...]}`), with `messages`.
 fn output(reply: &Value, tool: &str) -> Result<ToolResult, String> {
-    let messages: Vec<String> = reply
+    let mut messages: Vec<String> = reply
         .get("messages")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).take(200).map(str::to_string).collect())
@@ -352,14 +551,235 @@ fn output(reply: &Value, tool: &str) -> Result<ToolResult, String> {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|r| usize::try_from(r).ok()).collect())
             .unwrap_or_default();
-        return Ok(ToolResult { output: Output::Selection { layer, rows }, messages });
+        return Ok(ToolResult { losses: Vec::new(), output: Output::Selection { layer, rows }, messages });
     }
     let mut outs = Vec::new();
+    let mut grouped_losses: Vec<(rustgis_data::loss::LossCode, Vec<(usize, String, String)>)> = Vec::new();
+    let mut grouped_plain: Vec<(String, Vec<(usize, String, String)>)> = Vec::new();
+    let mut output_idx = 0usize;
+    let mut push_report = |idx: usize, name: &str, report: rustgis_data::ReadReport| {
+        for note in report.messages {
+            match note.loss {
+                Some(code) => {
+                    if let Some((_, entries)) = grouped_losses.iter_mut().find(|(c, _)| *c == code) {
+                        entries.push((idx, name.to_string(), note.text));
+                    } else {
+                        grouped_losses.push((code, vec![(idx, name.to_string(), note.text)]));
+                    }
+                }
+                None => {
+                    if let Some((_, entries)) = grouped_plain.iter_mut().find(|(t, _)| *t == note.text) {
+                        entries.push((idx, name.to_string(), note.text));
+                    } else {
+                        let key = note.text.clone();
+                        grouped_plain.push((key, vec![(idx, name.to_string(), note.text)]));
+                    }
+                }
+            }
+        }
+    };
     for v in reply.get("layers").and_then(Value::as_array).into_iter().flatten().take(64) {
-        outs.push(OutputLayer::Vector(dataset(v, tool)?));
+        let (ds, report) = dataset(v, tool)?;
+        push_report(output_idx, &ds.name, report);
+        output_idx += 1;
+        outs.push(OutputLayer::Vector(ds));
     }
     for v in reply.get("tables").and_then(Value::as_array).into_iter().flatten().take(64) {
-        outs.push(OutputLayer::Table(dataset(v, tool)?));
+        let (ds, report) = dataset(v, tool)?;
+        push_report(output_idx, &ds.name, report);
+        output_idx += 1;
+        outs.push(OutputLayer::Table(ds));
     }
-    Ok(ToolResult { output: Output::Layers(outs), messages })
+    let losses = grouped_losses
+        .into_iter()
+        .map(|(code, entries)| rustgis_data::loss::LossMessage { code, text: format_grouped_notice(tool, &entries) })
+        .collect();
+    for (_, entries) in grouped_plain {
+        messages.push(format_grouped_notice(tool, &entries));
+    }
+    Ok(ToolResult { losses, output: Output::Layers(outs), messages })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::raster::Crs;
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+
+    /// A plugin tool is given a layer held in another system in longitude/latitude, as GeoJSON is,
+    /// whole or as its selection.
+    #[test]
+    fn a_held_layer_reaches_a_tool_in_longitude_latitude() {
+        struct Held(Dataset, Vec<usize>);
+        impl Inputs for Held {
+            fn dataset(&self, l: &str) -> Option<&Dataset> {
+                (l == "Wells").then_some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &self.1
+            }
+        }
+        let mut ds = Dataset::new("Wells", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(11.6, 48.8))), vec![]);
+        ds.hold_in(Crs::Epsg(32632)).unwrap();
+        let near = |v: &Value, lon: f64, lat: f64| {
+            let c = &v["geometry"]["coordinates"];
+            (c[0].as_f64().unwrap() - lon).abs() < 1e-9 && (c[1].as_f64().unwrap() - lat).abs() < 1e-9
+        };
+        let whole = layer_geojson(&Held(ds.clone(), vec![]), "input", "Wells", &mut Default::default()).unwrap();
+        let f = whole["features"].as_array().unwrap();
+        assert_eq!(f.len(), 2);
+        assert!(near(&f[0], 11.5, 48.7) && near(&f[1], 11.6, 48.8), "{whole}");
+        let picked = layer_geojson(&Held(ds, vec![1]), "input", "Wells", &mut Default::default()).unwrap();
+        let f = picked["features"].as_array().unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(near(&f[0], 11.6, 48.8), "{picked}");
+    }
+
+    /// A raster layer named where a plugin tool takes a layer is refused, as a raster, rather than
+    /// given to it as an empty collection (#4242).
+    #[test]
+    fn a_raster_layer_is_refused_where_a_plugin_tool_takes_a_layer() {
+        struct Raster(Dataset);
+        impl Inputs for Raster {
+            fn dataset(&self, l: &str) -> Option<&Dataset> {
+                (l == "dem").then_some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn is_raster(&self, l: &str) -> bool {
+                l == "dem"
+            }
+        }
+        // As the map holds a raster's layer: no rows, no geometry.
+        let inputs = Raster(Dataset::new("dem", GeometryType::None, vec![]));
+        let refused = layer_geojson(&inputs, "zones", "dem", &mut Default::default()).unwrap_err();
+        assert_eq!(refused, "'dem' is a raster layer, and 'zones' doesn't take rasters");
+    }
+
+    /// GeoJSON loss notices from plugin tool outputs (layers and tables) reach `ToolResult.losses`
+    /// grouped as one notice per `LossCode` across all outputs (with count and layer names), while
+    /// clean outputs emit none.
+    #[test]
+    fn plugin_tool_output_propagates_geojson_loss_notices_and_stays_clean_when_lossless() {
+        let clean = json!({
+            "layers": [{
+                "name": "Clean",
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "features": [{"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}}]
+                }
+            }],
+            "tables": [{
+                "name": "CleanTable",
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "features": [{"type": "Feature", "properties": {"b": 2}, "geometry": null}]
+                }
+            }]
+        });
+        let res = output(&clean, "demo").unwrap();
+        assert!(res.losses.is_empty(), "clean output must have no losses: {:?}", res.losses);
+        assert!(res.messages.is_empty(), "clean output must have no messages: {:?}", res.messages);
+
+        // Single lossy output keeps its direct layer-prefixed message.
+        let single = json!({
+            "layers": [{
+                "name": "Solo",
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 100.0]}}]
+                }
+            }]
+        });
+        let res = output(&single, "demo").unwrap();
+        assert_eq!(res.losses.len(), 1, "{:?}", res.losses);
+        assert_eq!(res.losses[0].code, rustgis_data::loss::LossCode::DroppedZm);
+        assert!(res.losses[0].text.starts_with("Solo: "), "{:?}", res.losses[0].text);
+        assert!(res.messages.is_empty(), "classified losses belong in losses only: {:?}", res.messages);
+
+        // Multiple outputs sharing a loss kind emit one grouped notice per LossCode with count and names.
+        let point_3d = |name: &str, crs: Option<&str>| {
+            let mut fc = json!({
+                "type": "FeatureCollection",
+                "features": [{"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1200.0]}}]
+            });
+            if let Some(crs) = crs {
+                fc["crs"] = json!({"type": "name", "properties": {"name": crs}});
+            }
+            json!({"name": name, "geojson": fc})
+        };
+        let lossy = json!({
+            "layers": [
+                point_3d("Peaks", Some("urn:ogc:def:crs:CUSTOM::999")),
+                point_3d("Ridges", None),
+                point_3d("Valleys", None),
+                point_3d("Passes", None),
+            ],
+            "tables": [{
+                "name": "Summary",
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:CUSTOM::888"}},
+                    "features": [{"type": "Feature", "properties": {"n": 1}, "geometry": null}]
+                }
+            }]
+        });
+        let res = output(&lossy, "demo").unwrap();
+        assert_eq!(res.losses.len(), 2, "must emit exactly one LossMessage per LossCode: {:?}", res.losses);
+        let zm = res.losses.iter().find(|l| l.code == rustgis_data::loss::LossCode::DroppedZm).expect("DroppedZm loss");
+        assert!(
+            zm.text.contains("4 outputs (Peaks, Ridges, Valleys, and 1 more)"),
+            "expected grouped count and layer names for DroppedZm, got: {}",
+            zm.text
+        );
+        let crs = res.losses.iter().find(|l| l.code == rustgis_data::loss::LossCode::AssumedCrs).expect("AssumedCrs loss");
+        assert!(
+            crs.text.contains("2 outputs (Peaks, Summary)") && crs.text.contains("CUSTOM::999") && crs.text.contains("CUSTOM::888"),
+            "expected grouped count, output names, and both distinct CRS details for AssumedCrs, got: {}",
+            crs.text
+        );
+        assert!(res.messages.is_empty(), "classified losses belong in losses only: {:?}", res.messages);
+
+        // Unnamed outputs share the fallback tool name, but each output is still counted accurately.
+        let unnamed = json!({
+            "layers": [
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1.0]}}]}},
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 2.0]}}]}},
+                point_3d("Peaks", None),
+            ]
+        });
+        let res = output(&unnamed, "demo").unwrap();
+        assert_eq!(res.losses.len(), 1, "{:?}", res.losses);
+        assert!(
+            res.losses[0].text.contains("3 outputs (demo, demo, Peaks)"),
+            "two unnamed outputs plus Peaks must count as 3 outputs, got: {}",
+            res.losses[0].text
+        );
+
+        // Plain (unclassified) GeoJSON notes (e.g. IAU planetocentric CRS) are grouped across outputs too.
+        let mars_layer = |name: &str| {
+            json!({
+                "name": name,
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:IAU_2015::49900"}},
+                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 20.0]}}]
+                }
+            })
+        };
+        let plain = json!({
+            "layers": [mars_layer("MarsA"), mars_layer("MarsB"), mars_layer("MarsC")]
+        });
+        let res = output(&plain, "demo").unwrap();
+        assert!(res.losses.is_empty(), "IAU planetocentric note is plain, not a loss: {:?}", res.losses);
+        assert_eq!(res.messages.len(), 1, "identical plain notes across outputs must group into 1 message: {:?}", res.messages);
+        assert!(
+            res.messages[0].contains("3 outputs (MarsA, MarsB, MarsC)") && res.messages[0].contains("IAU_2015::49900"),
+            "expected grouped plain note with count and output names, got: {}",
+            res.messages[0]
+        );
+    }
 }

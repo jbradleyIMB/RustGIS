@@ -179,7 +179,12 @@ fn type_size(ty: u16) -> Option<usize> {
 
 /// What a JPEG's EXIF says; `None` when it has no EXIF.
 pub fn read_exif(bytes: &[u8]) -> Option<Exif> {
-    let t = Tiff::new(exif_block(bytes)?)?;
+    read_exif_block(exif_block(bytes)?)
+}
+
+/// What an EXIF block (a TIFF structure, after its `Exif` mark) says.
+pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
+    let t = Tiff::new(block)?;
     let ifd0 = t.entries(usize::try_from(t.u32(4)?).ok()?);
     let mut x = Exif { orientation: 1, ..Exif::default() };
     x.make = find(&ifd0, 0x010F).and_then(|e| t.ascii(e));
@@ -342,7 +347,7 @@ impl Reader {
             return;
         }
         match feature(file, bytes, self.ds.features.len() as u64) {
-            Ok(f) => self.ds.features.push(f),
+            Ok(f) => self.ds.features.push_row(f),
             Err(e) => self.leave_out(e),
         }
     }
@@ -366,10 +371,16 @@ impl Reader {
             let shown: Vec<&str> = left_out.iter().take(10).map(String::as_str).collect();
             let more = if left_out.len() > 10 { format!(" (and {} more)", left_out.len() - 10) } else { String::new() };
             let what = if left_out.len() == 1 { "1 photo".to_string() } else { format!("{} photos", left_out.len()) };
-            self.report.messages.push(format!("{what} left out: {}{more}", shown.join("; ")));
+            self.report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{what} left out: {}{more}", shown.join("; ")),
+            ));
         }
         if self.over {
-            self.report.messages.push(format!("a photo layer holds up to {MAX_PHOTOS} photos; the rest were left out"));
+            self.report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedOverLimit,
+                format!("a photo layer holds up to {MAX_PHOTOS} photos; the rest were left out"),
+            ));
         }
         (self.ds, self.report)
     }

@@ -9,16 +9,21 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("s3.connect", "Connect to S3", "Home › Add › S3", connect).params(
+        C::new("s3.connect", "Connect to S3", "Home › Add › S3", connect).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).params(
             r#"{"name"?: text (default "default"), "endpoint"?: "https://… of an S3-compatible service (MinIO, Cloudflare R2, Wasabi…); AWS when absent", "region"?: text (default us-east-1), "buckets"?: [names] (the buckets it serves; others are read anonymously unless browsed through it with s3.list), "accessKeyId"?: text, "secretAccessKey"?: text, "sessionToken"?: text, "profile"?: "an AWS profile in ~/.aws/credentials and config (desktop)", "anonymous"?: bool (no credentials), "environment"?: bool (AWS_ACCESS_KEY_ID… from the environment, desktop)} — without keys, a profile or environment, the connection is anonymous; credentials are kept for the session only"#,
         )
         .view(),
-        C::new("s3.disconnect", "Disconnect From S3", "Home › Add › S3", disconnect).view().params(r#"{"name": text}"#),
-        C::new("s3.connections", "S3 Connections", "Home › Add › S3", |_s, _p| {
-            Ok(json!({"connections": s3::connections().iter().map(Connection::public).collect::<Vec<_>>()}))
-        })
+        C::new("s3.disconnect", "Disconnect From S3", "Home › Add › S3", disconnect).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"name": text}"#),
+        C::new("s3.connections", "S3 Connections", "Home › Add › S3", |s, _p| {
+            let connections = s3::connections()
+                .into_iter()
+                .filter(|c| visible_to_session(s, c))
+                .map(|c| c.public())
+                .collect::<Vec<_>>();
+            Ok(json!({"connections": connections}))
+        }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
-        C::new("s3.list", "List S3 Bucket", "Home › Add › S3", list).view().params(
+        C::new("s3.list", "List S3 Bucket", "Home › Add › S3", list).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
             r#"{"url"?: "s3://bucket/prefix/", "bucket"?: text, "prefix"?: text, "connection"?: "a connection's name: its buckets when no bucket is given; a bucket listed through it is served by it from then on", "limit"?: number (default 1000, at most 10000)}"#,
         ),
     ]
@@ -40,7 +45,7 @@ fn credentials(p: &Value) -> Result<(Option<Credentials>, Option<String>, Option
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(name) = text("profile") {
-            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
+            let home = super::given_paths::home_folder();
             let file = |var: &str, default: &str| {
                 std::env::var_os(var).map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".aws").join(default)))
             };
@@ -79,7 +84,19 @@ fn credentials(p: &Value) -> Result<(Option<Credentials>, Option<String>, Option
     Ok((None, None, None, "anonymous"))
 }
 
-fn connect(_s: &mut Session, p: &Value) -> CmdResult {
+pub(super) fn connect(_s: &mut Session, p: &Value) -> CmdResult {
+    install(p, None)
+}
+
+/// The login of the saved connection `id`, made live under this session's runtime token
+/// `binding` in one step (see `rustgis_tiles::s3::connect_saved`): it signs only the addresses
+/// that name the binding, never one found by its bucket or host. Takes the same parameters as
+/// `s3.connect`.
+pub(super) fn connect_saved(_s: &mut Session, p: &Value, binding: &str, id: &str) -> CmdResult {
+    install(p, Some((binding, id)))
+}
+
+fn install(p: &Value, saved: Option<(&str, &str)>) -> CmdResult {
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("default").to_string();
     let endpoint = ps(p, "endpoint").map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
     let (creds, region, profile_endpoint, source) = credentials(p)?;
@@ -106,19 +123,68 @@ fn connect(_s: &mut Session, p: &Value) -> CmdResult {
         buckets,
         credentials: creds,
     };
-    s3::connect(c.clone())?;
+    match saved {
+        Some((binding, id)) => s3::connect_saved(c.clone(), binding, id)?,
+        None => s3::connect(c.clone())?,
+    }
     let c = s3::connection(&c.name).unwrap_or(c);
     let mut out = c.public();
     out["credentials"] = json!(source);
     Ok(out)
 }
 
-fn disconnect(_s: &mut Session, p: &Value) -> CmdResult {
+fn disconnect(s: &mut Session, p: &Value) -> CmdResult {
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or("name is required")?;
+    if !s.policy_allows_reserved() {
+        return Err("disconnecting S3 connections requires user authorization".into());
+    }
+    if let Some(c) = s3::connection(name)
+        && s3::binding_of(&c.name).is_some()
+        && owned_saved_binding(s, &c).is_none()
+    {
+        return Err(format!("no S3 connection named '{name}'"));
+    }
     if !s3::disconnect(name) {
         return Err(format!("no S3 connection named '{name}'"));
     }
     Ok(Value::Null)
+}
+
+/// The runtime token of this session's saved S3 connection login when `conn` belongs to `s`.
+fn owned_saved_binding(s: &Session, conn: &Connection) -> Option<String> {
+    if s.web_logins.is_anonymous() {
+        return None;
+    }
+    let binding = s3::binding_of(&conn.name)?;
+    let (_, id) = s3::saved_connection(&binding)?;
+    let saved = s.connections.find(&id).filter(|c| c.kind == "s3" && c.name == conn.name)?;
+    (s.s3_binding(&saved.id) == Some(binding.as_str())).then_some(binding)
+}
+
+/// Whether `conn` may be exposed to `s` in `s3.connections` or bucketless `s3.list`.
+fn visible_to_session(s: &Session, conn: &Connection) -> bool {
+    if s3::binding_of(&conn.name).is_some() {
+        owned_saved_binding(s, conn).is_some() && s.policy_allows_reserved()
+    } else {
+        (!s.web_logins.is_anonymous() && s.policy_allows_reserved()) || conn.credentials.is_none()
+    }
+}
+
+/// Policy reach of `s3.list` from its parameters alone: naming a connection (which uses keys and
+/// grants the bucket to it) or listing buckets without naming one requires `Effect::Reserved`.
+pub(crate) fn declared_reach(p: &Value) -> crate::policy::Effects {
+    let names_connection = ps(p, "connection").is_some_and(|n| !n.trim().is_empty());
+    let names_bucket = ps(p, "url").is_some_and(|u| !u.trim().is_empty()) || ps(p, "bucket").is_some_and(|b| !b.trim().is_empty());
+    if names_connection || !names_bucket {
+        crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)
+    } else {
+        crate::policy::Effects::NONE
+    }
+}
+
+/// Session-aware policy reach of `s3.list`.
+pub(crate) fn list_reach(_s: &Session, p: &Value) -> crate::policy::Effects {
+    declared_reach(p)
 }
 
 /// The bucket and prefix a listing names.
@@ -140,41 +206,100 @@ fn target(p: &Value) -> Result<(Option<String>, String), String> {
     Ok((bucket, prefix))
 }
 
-fn list(_s: &mut Session, p: &Value) -> CmdResult {
+/// Resolves the bucket listing connection and request URL for `s3.list`. When no signed
+/// connection is authorized for this scope, wraps the URL with [`s3::anonymous`] so transport
+/// preparation never attaches an implicit bucket or endpoint signer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bucket_list_url(
+    s: &Session,
+    bucket: &str,
+    prefix: &str,
+    token: Option<&str>,
+    named: Option<&s3::Connection>,
+) -> Result<String, String> {
+    if named.is_some() && !s.policy_allows_reserved() {
+        return Err("listing through a named S3 connection requires user authorization".into());
+    }
+    let allow_implicit = !s.web_logins.is_anonymous() && s.policy_allows_reserved();
+    let conn = named.cloned().or_else(|| s3::for_bucket(bucket).filter(|c| allow_implicit || c.credentials.is_none()));
+    let url = s3::list_url(bucket, prefix, token, conn.as_ref());
+    match &conn {
+        Some(c) if c.credentials.is_some() => match s3::binding_of(&c.name) {
+            Some(_) => {
+                let binding = owned_saved_binding(s, c).ok_or_else(|| format!("no S3 connection named '{}'", c.name))?;
+                s3::bound_url(&binding, &url)
+            }
+            None => Ok(url),
+        },
+        _ => Ok(s3::anonymous(&url)),
+    }
+}
+
+pub(super) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let (bucket, prefix) = target(p)?;
     let named = match ps(p, "connection").map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => Some(s3::connection(n).ok_or_else(|| format!("no S3 connection named '{n}'"))?),
+        Some(n) => {
+            if !s.policy_allows_reserved() {
+                return Err("listing through a named S3 connection requires user authorization".into());
+            }
+            let c = s3::connection(n).ok_or_else(|| format!("no S3 connection named '{n}'"))?;
+            if s3::binding_of(&c.name).is_some() && owned_saved_binding(s, &c).is_none() {
+                return Err(format!("no S3 connection named '{n}'"));
+            }
+            Some(c)
+        }
         None => None,
     };
     let limit = super::f(p, "limit").map(|l| l.clamp(1.0, s3::MAX_LIST as f64) as usize).unwrap_or(1000);
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (bucket, prefix, named, limit);
-        Err("in the web app, browse buckets with Home › Add Data › S3…".into())
+        Err("in the web app, browse buckets with Home › Add › Add Data › S3…".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let fetch = |url: &str| crate::render::rustgis_tiles::cache::download_blocking(url);
+        let fetch =
+            |url: &str| crate::render::rustgis_tiles::cache::download_blocking(url).map_err(|e| crate::sources::scrub_s3_wrappers(&e));
+        // A saved connection's login signs only the addresses that name this session's binding.
+        let through = |c: &s3::Connection, url: String| match s3::binding_of(&c.name) {
+            Some(_) => {
+                let binding = owned_saved_binding(s, c).ok_or_else(|| format!("no S3 connection named '{}'", c.name))?;
+                s3::bound_url(&binding, &url)
+            }
+            None => Ok(url),
+        };
         let Some(bucket) = bucket else {
+            if !s.policy_allows_reserved() {
+                return Err("give a bucket (or an s3:// address)".into());
+            }
             // A connection's buckets (ListBuckets needs its credentials).
             let c = named
-                .or_else(|| s3::connections().into_iter().find(|c| c.credentials.is_some()))
+                .or_else(|| s3::connections().into_iter().find(|c| c.credentials.is_some() && visible_to_session(s, c)))
                 .ok_or("give a bucket (or an s3:// address), or connect with credentials first to list your buckets")?;
             if c.credentials.is_none() {
                 return Err(format!("'{}' is anonymous: listing its buckets needs credentials; give a bucket", c.name));
             }
-            let buckets = s3::parse_buckets(&fetch(&s3::buckets_url(&c))?)?;
+            let buckets = s3::parse_buckets(&fetch(&through(&c, s3::buckets_url(&c))?)?)?;
             return Ok(json!({"connection": c.name, "buckets": buckets}));
         };
         // A bucket listed through a connection is served by it from then on (its objects are read
         // with its keys); otherwise the bucket's own connection, if any, or anonymously.
         if let Some(c) = &named {
-            s3::grant(&c.name, &bucket);
+            if !s.policy_allows_reserved() {
+                return Err("listing through a named S3 connection requires user authorization".into());
+            }
+            match s3::binding_of(&c.name) {
+                Some(_) => {
+                    let binding = owned_saved_binding(s, c).ok_or_else(|| format!("no S3 connection named '{}'", c.name))?;
+                    s3::grant_saved(&binding, &bucket)?;
+                }
+                None => s3::grant(&c.name, &bucket),
+            }
         }
-        let conn = named.or_else(|| s3::for_bucket(&bucket));
         let (mut prefixes, mut objects, mut token, mut pages) = (Vec::new(), Vec::new(), None::<String>, 0);
         loop {
-            let page = s3::parse_list(&fetch(&s3::list_url(&bucket, &prefix, token.as_deref(), conn.as_ref()))?)?;
+            let url = bucket_list_url(s, &bucket, &prefix, token.as_deref(), named.as_ref())?;
+            let page = s3::parse_list(&fetch(&url)?)?;
             prefixes.extend(page.prefixes);
             objects.extend(page.objects);
             pages += 1;

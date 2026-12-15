@@ -5,8 +5,8 @@
 
 use egui::epaint::Vertex;
 use egui::{Color32, Mesh, Painter, Rect, Shape, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, pos2, vec2};
-use rustgis_engine::geom::{Coord, Extent, merc_to_lonlat};
-use rustgis_engine::map::{Basemap, Globe, Map};
+use rustgis_engine::geom::{Coord, Extent, extent_to_merc, merc_to_lonlat};
+use rustgis_engine::map::{Globe, Map, Rgba};
 use rustgis_engine::render::{self, GLOBE_GLOW, STAR_TILE, View};
 
 use crate::theme::c32;
@@ -26,6 +26,23 @@ const TILE_REFRESH: f64 = 0.5;
 /// are smooth gradients, so scaling doesn't show).
 const SPRITE_R: f32 = 512.0;
 
+/// The view a drape of `boxes` is drawn with: the camera's scale, at up to `ppp` pixels per
+/// point and no finer than `detail` (metres per point at `ppp`).
+fn drape_view(map: &Map, w: f64, h: f64, ppp: f32, detail: f64, boxes: &[Extent]) -> View {
+    // A whole-world drape can otherwise grow to tens of millions of pixels as the camera
+    // zooms in, despite showing only a screen's worth of detail. Bound the combined area,
+    // including both antimeridian patches, as well as each side. Its margins and Web
+    // Mercator's stretched high latitudes take a few screens' worth of pixels to show the view
+    // near screen density; more sharpens it little and stalls the frames that draw it.
+    let area: f64 = boxes.iter().map(extent_to_merc).map(|b| b.width() * b.height()).sum();
+    let p = f64::from(ppp);
+    let pixels = (2.0 * w * h * p * p).clamp(131_072.0, 2_097_152.0);
+    let sample_res = detail.max((area / pixels).sqrt() * p);
+    // Coarsen the pixels, never the camera's scale: symbols and strokes are sized in points,
+    // so drawing at a coarser scale would bake them in larger than they are.
+    View { width: w, height: h, pixels_per_point: p * map.camera.res / sample_res, camera: map.camera, sky: true }
+}
+
 /// What a drape shows, besides the view: a change draws it again.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct DrapeKey {
@@ -33,6 +50,16 @@ pub(crate) struct DrapeKey {
     pub rev: u64,
     /// Streamed layers' reads finished so far.
     pub sources: u64,
+    /// Source detail is independent of the drape texture's capped pixel density (#3750).
+    tile_detail: u32,
+}
+
+impl DrapeKey {
+    /// Captures source detail inside the map view's `with_display_scale` scope. The fallback
+    /// scale of 1 is used only without that scope, where a drape draws at logical resolution.
+    pub(crate) fn new(rev: u64, sources: u64) -> Self {
+        Self { rev, sources, tile_detail: render::rustgis_tiles::template::detail(1.0).to_bits() }
+    }
 }
 
 struct Drape {
@@ -51,7 +78,7 @@ struct Drape {
 }
 
 struct Sprites {
-    key: Basemap,
+    key: (Rgba, bool),
     under: TextureHandle,
     over: TextureHandle,
 }
@@ -75,7 +102,6 @@ impl GlobeDrape {
 
     /// Makes sure the drape covers the `w × h` view, drawing it again when the view has turned
     /// or zoomed past it or the map changed. False when there is nothing to drape.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(&mut self, ctx: &egui::Context, map: &mut Map, key: DrapeKey, tiles: u64, w: f64, h: f64, ppp: f32, time: f64) -> bool {
         let g = Globe::new(&map.camera, w, h);
         // A screen's worth of detail: at most one point per pixel, so a dense screen keeps the
@@ -96,8 +122,7 @@ impl GlobeDrape {
             let (detail, margin) = if zooming_out { (res * ZOOM_OUT_COARSER, ZOOM_OUT_MARGIN) } else { (res, MARGIN) };
             let boxes = g.drape_extents(w, h, margin);
             let max_side = ctx.input(|i| i.max_texture_side).clamp(256, 4096) as u32;
-            let camera = rustgis_engine::map::Camera { res: detail, ..map.camera };
-            let view = View { width: w, height: h, pixels_per_point: f64::from(drape_ppp), camera };
+            let view = drape_view(map, w, h, drape_ppp, detail, &boxes);
             let pictures = render::render_globe_drape(map, &view, &boxes, max_side);
             if pictures.is_empty() {
                 self.drape = None;
@@ -127,10 +152,11 @@ impl GlobeDrape {
                 .collect();
             self.drape = Some(Drape { key, ppp: drape_ppp, res: detail, cam_res: res, tiles, built: time, patches });
         }
-        // The atmosphere and lighting, drawn once for the basemap.
-        let skey = map.basemap;
+        // The atmosphere and lighting, drawn once for the background and the body (no
+        // atmosphere off the Earth).
+        let skey = (map.palette().0, map.body().is_earth());
         if self.sprites.as_ref().is_none_or(|s| s.key != skey)
-            && let Some((under, over)) = render::globe_sprites(map.basemap, SPRITE_R)
+            && let Some((under, over)) = render::globe_sprites(skey.0, skey.1, SPRITE_R)
         {
             let tex = |name: &str, pm: &render::Pixmap| {
                 let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
@@ -145,7 +171,7 @@ impl GlobeDrape {
     /// where the settled frame draws them (laid edge to edge from the top left corner), at `ppp`
     /// pixels per point.
     pub fn paint_space(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect, map: &Map, ppp: f32) {
-        painter.rect_filled(rect, 0.0, c32(render::globe_space()));
+        painter.rect_filled(rect, 0.0, c32(render::globe_space(true)));
         if !map.view.effects.stars {
             return;
         }
@@ -173,14 +199,15 @@ impl GlobeDrape {
         let centre = pos2(rect.min.x + cx as f32, rect.min.y + cy as f32);
         let disc = g.disc_radius() as f32;
         let sprites = self.sprites.as_ref().filter(|_| g.disc_radius() < 3.0 * w.hypot(h));
-        let sprite_rect = Rect::from_center_size(centre, vec2(2.0, 2.0) * disc * GLOBE_GLOW);
+        // Stretched up and down to a tilted globe's ellipse.
+        let sprite_rect = Rect::from_center_size(centre, vec2(2.0 * disc, 2.0 * g.disc_height() as f32) * GLOBE_GLOW);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         match sprites {
             Some(s) => {
                 painter.image(s.under.id(), sprite_rect, full, Color32::WHITE);
             }
             None => {
-                painter.rect_filled(rect, 0.0, c32(map.basemap.palette().0));
+                painter.rect_filled(rect, 0.0, c32(map.palette().0));
             }
         }
         for mesh in self.meshes(rect, &g) {
@@ -231,8 +258,27 @@ mod tests {
     fn globe(lon: f64, res: f64) -> Map {
         let mut m = Map::new("m");
         m.projection = Projection::Globe;
-        m.camera = Camera { center: lonlat_to_merc(Coord::new(lon, 0.0)), res };
+        m.camera = Camera { center: lonlat_to_merc(Coord::new(lon, 0.0)), res, bearing: 0.0, pitch: 0.0 };
         m
+    }
+
+    #[test]
+    fn changing_display_detail_rebuilds_the_drape() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("globe_drape::tests::changing_display_detail_rebuilds_the_drape") {
+            return;
+        }
+        render::rustgis_tiles::template::set_sharp(true);
+        let ctx = egui::Context::default();
+        let mut m = globe(10.0, 20_000.0);
+        let mut d = GlobeDrape::default();
+        for (display, time) in [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0)] {
+            render::rustgis_tiles::template::with_display_scale(display, || {
+                let key = DrapeKey::new(0, 0);
+                assert!(d.prepare(&ctx, &mut m, key, 0, 200.0, 150.0, display, time));
+                assert_eq!(d.drape.as_ref().map(|d| d.built), Some(time), "a new source detail redraws the drape");
+            });
+        }
     }
 
     #[test]
@@ -241,7 +287,7 @@ mod tests {
         // picture (180°–170°W) is all on the far side. Its empty mesh crashed egui-wgpu.
         let ctx = egui::Context::default();
         let mut m = globe(70.0, 20_000.0);
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut d = GlobeDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
         assert_eq!(d.drape.as_ref().map(|d| d.patches.len()), Some(2));
@@ -255,7 +301,7 @@ mod tests {
     fn zooming_out_draws_a_wider_drape_and_keeps_it() {
         let ctx = egui::Context::default();
         let mut m = globe(10.0, 500.0);
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut d = GlobeDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
         // Out past the margin: drawn again, coarser and wider ...
@@ -269,5 +315,51 @@ mod tests {
         assert_eq!(d.drape.as_ref().map(|d| d.built), built);
         // The sprites are drawn once and kept while zooming.
         assert!(d.sprites.is_some());
+    }
+
+    #[test]
+    fn a_drape_keeps_the_camera_scale() {
+        // Zoomed out over the whole globe, and zooming out further: the drape is coarse, but
+        // drawn at the camera's scale, or its point symbols would grow on the moving globe.
+        let m = globe(15.0, 10_000.0);
+        let (w, h) = (1100.0, 800.0);
+        let g = Globe::new(&m.camera, w, h);
+        for (detail, margin) in [(10_000.0, MARGIN), (10_000.0 * ZOOM_OUT_COARSER, ZOOM_OUT_MARGIN)] {
+            let boxes = g.drape_extents(w, h, margin);
+            let view = drape_view(&m, w, h, 1.0, detail, &boxes);
+            assert_eq!(view.camera, m.camera);
+            assert!(view.pixels_per_point < 1.0, "a whole-globe drape is coarser than the screen");
+            let pixels: f64 = boxes.iter().map(extent_to_merc).map(|b| b.width() * b.height()).sum::<f64>()
+                * (view.pixels_per_point / m.camera.res).powi(2);
+            assert!(pixels <= 2_097_152.0 * 1.001, "{pixels} pixels");
+        }
+    }
+
+    #[test]
+    fn navigating_a_planet_reuses_the_drape() {
+        for lat in [0.0, 25.0, 70.0] {
+            let ctx = egui::Context::default();
+            let mut m = globe(15.0, 20_000.0);
+            m.body = "moon".into();
+            m.camera.center = lonlat_to_merc(Coord::new(15.0, lat));
+            let key = DrapeKey::new(0, 0);
+            let mut d = GlobeDrape::default();
+            assert!(d.prepare(&ctx, &mut m, key, 0, 1100.0, 800.0, 2.0, 0.0));
+            let mut rebuilt = 0;
+            for i in 1..=60 {
+                m.camera.center = lonlat_to_merc(Coord::new(15.0 + i as f64 * 0.1, lat));
+                m.camera.res = 20_000.0 * (1.0 - i as f64 * 0.001);
+                let built = d.drape.as_ref().map(|d| d.built);
+                assert!(d.prepare(&ctx, &mut m, key, 0, 1100.0, 800.0, 2.0, i as f64 / 60.0));
+                let pixels: usize =
+                    d.drape.as_ref().into_iter().flat_map(|d| &d.patches).map(|p| p.2.resolution().iter().product::<usize>()).sum();
+                assert!(pixels <= 2_097_152, "navigation textures grew to {pixels} pixels");
+                rebuilt += usize::from(d.drape.as_ref().map(|d| d.built) != built);
+                let g = Globe::new(&m.camera, 1100.0, 800.0);
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0));
+                assert!(!d.meshes(rect, &g).is_empty());
+            }
+            assert!(rebuilt <= 2, "a small pan/zoom rebuilt the drape {rebuilt} times at {lat}°");
+        }
     }
 }

@@ -1,0 +1,1490 @@
+//! A large tiled GeoTIFF on this computer is read in place (#2761): the map reads the part in view
+//! at the level the view needs instead of drawing one overview at every zoom, geoprocessing tools
+//! read the file, and a project keeps it as the file it is. A file that fits, or one with a
+//! sidecar the in-place reader wouldn't apply, is held whole as before.
+
+use super::*;
+use crate::cmd::raster::HELD_WHOLE;
+use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+
+/// A directory of its own for one test's files, removed when it goes, whether the test passed.
+struct Dir(std::path::PathBuf);
+
+impl std::ops::Deref for Dir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(name: &str) -> Dir {
+    let d = std::env::temp_dir().join(format!("rustgis-2761-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    Dir(d)
+}
+
+/// Holds files whole up to `max` samples on this thread while it lives, then as before.
+pub(super) struct HeldWhole;
+
+impl HeldWhole {
+    pub(super) fn at(max: usize) -> HeldWhole {
+        HELD_WHOLE.with(|c| c.set(Some(max)));
+        HeldWhole
+    }
+}
+
+impl Drop for HeldWhole {
+    fn drop(&mut self) {
+        HELD_WHOLE.with(|c| c.set(None));
+    }
+}
+
+/// A 1024-pixel RGB cloud-optimised GeoTIFF over 10°–11° E, 45°–46° N in tiles of 512, with its
+/// 512 overview: 3.1 million samples. Its red band is a checkerboard of single pixels (200 and
+/// 20), which an overview averages away; green and blue climb across and down it.
+pub(super) fn checkerboard(dir: &std::path::Path) -> String {
+    const N: u32 = 1024;
+    let at = |f: fn(u32, u32) -> f32| (0..N * N).map(|i| f(i % N, i / N)).collect::<Vec<f32>>();
+    let bands = vec![at(|x, y| if (x + y) % 2 == 0 { 200.0 } else { 20.0 }), at(|x, _| (x / 4) as f32), at(|_, y| (y / 4) as f32)];
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 1.0 / f64::from(N), pixel_height: -1.0 / f64::from(N) };
+    let r = Raster::new("checks", N, N, bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "UInt8").unwrap();
+    let path = dir.join("checks.tif");
+    let info = rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    assert_eq!(info.levels, vec![(N, N), (N / 2, N / 2)], "the fixture's levels");
+    path.display().to_string()
+}
+
+/// The notices given since `mark`, as text.
+fn said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).collect()
+}
+
+/// The raster layer named `name`.
+fn raster<'a>(s: &'a Session, name: &str) -> &'a rustgis_map::raster::RasterLayer {
+    s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).unwrap()
+}
+
+/// The map zoomed in on 80 of the file's pixels a side, drawn 320 pixels a side: each of its
+/// pixels four of the export's.
+fn zoomed_in(s: &mut Session) -> tiny_skia::Pixmap {
+    s.run("map.basemap", &json!({"name": "blank"})).unwrap();
+    let side = 80.0 / 1024.0;
+    s.run("map.zoomToExtent", &json!({"extent": [10.4, 45.4, 10.4 + side, 45.4 + side]})).unwrap();
+    let png = crate::cmd::share::map_png(s, Some(320.0), Some(320.0), None).unwrap();
+    crate::render::decode_png(&png).unwrap()
+}
+
+/// The mean difference of two drawings' red values, pixel for pixel.
+fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
+    assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+    let total: u64 = a.pixels().iter().zip(b.pixels()).map(|(p, q)| u64::from(p.demultiply().red().abs_diff(q.demultiply().red()))).sum();
+    total as f64 / a.pixels().len() as f64
+}
+
+/// Added past the size held whole, the file is read in place: the layer holds the 512 overview,
+/// says so (and that geoprocessing tools and the commands that make a raster read the file), and draws zoomed in as the file held whole
+/// does, its single-pixel checks and all; drawn from the overview it holds, the checks are gone.
+#[test]
+fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
+    let d = dir("draw");
+    let path = checkerboard(&d);
+    // Held whole (the file fits): the full image, drawn from the pixels held.
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(!raster(&whole, "checks").tiled, "a file that fits is held whole");
+    assert_eq!(raster(&whole, "checks").data.as_ref().map(|r| (r.width, r.overview)), Some((1024, None)));
+    let reference = zoomed_in(&mut whole);
+    // Past the size held whole: read in place.
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let rl = raster(&s, "checks");
+    assert!(rl.tiled && !rl.in_place, "read in place as a file");
+    assert_eq!(rl.data.as_ref().map(|r| (r.width, r.height, r.overview)), Some((512, 512, Some((1024, 1024)))));
+    let notes = said(&s, mark);
+    assert!(
+        notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
+            && n.contains("geoprocessing tools and the commands that make a raster read the file")
+            && n.contains("Polygons to Raster's template grid")
+            && n.contains("read a 512 × 512 overview")),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n.contains("showing a")), "not said as an overview shown at every zoom: {notes:?}");
+    let in_place = zoomed_in(&mut s);
+    let near = red_difference(&in_place, &reference);
+    assert!(near < 2.0, "zoomed in, the full image is drawn: {near}");
+    // Drawn from the overview the layer holds (as before #2761), the checks average away.
+    s.map_mut().layers.iter_mut().filter_map(|l| l.raster.as_mut()).for_each(|rl| rl.tiled = false);
+    let held = zoomed_in(&mut s);
+    let far = red_difference(&held, &reference);
+    assert!(far > 40.0, "the overview drawn instead differs: {far}");
+}
+
+#[test]
+fn adding_the_same_tiff_preserves_only_the_current_shared_header() {
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::cog::example;
+    let d = dir("header");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    let params = json!({"path": path});
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &params).unwrap();
+    }
+    assert!(raster(&s, "checks").tiled);
+
+    // An unchanged file can be held on a later add (for example after a memory-budget change).
+    // Keep no reference to the header during that add: the first layer addresses it by path.
+    let landed = cog::info_landed(&path).unwrap();
+    let original = std::sync::Arc::downgrade(&landed);
+    drop(landed);
+    s.run("layer.addData", &params).unwrap();
+    assert!(!raster(&s, "checks (2)").tiled);
+    let landed = cog::info_landed(&path).expect("the first layer's header is still in the cache");
+    assert!(std::sync::Weak::ptr_eq(&original, &std::sync::Arc::downgrade(&landed)));
+
+    // Replacing the TIFF at that path must not reuse the first layer's header.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, example(64, 16)).unwrap();
+    let _held = HeldWhole::at(1);
+    s.run("layer.addData", &params).unwrap();
+    let replaced = cog::info_landed(&path).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&replaced, &landed));
+    assert_eq!(replaced.layout.levels.first().unwrap().width, 64);
+    assert!(raster(&s, "checks (3)").tiled);
+
+    // A failed probe of a broken replacement cannot delay re-adding its repaired file.
+    std::fs::write(&path, b"not a TIFF").unwrap();
+    s.run("layer.addData", &params).unwrap_err();
+    std::fs::write(&path, example(128, 16)).unwrap();
+    s.run("layer.addData", &params).unwrap();
+    assert_eq!(cog::info_landed(&path).unwrap().layout.levels.first().unwrap().width, 128);
+    assert!(raster(&s, "checks (4)").tiled);
+}
+
+#[test]
+fn read_ahead_does_not_land_a_retired_tiff_header() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::cog::example;
+
+    let d = dir("retired-header");
+    let path = d.join("grid.tif");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, example(64, 16)).unwrap();
+    let params = json!({"path": path});
+    let mut s = Session::new(Project::default());
+    let _held = HeldWhole::at(1);
+    let read = |s: &mut Session| read_ahead(s, "layer.addData", &params).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+
+    let finished = read(&mut s);
+    assert!(cog::info_landed(path).is_some());
+    cog::forget_local_file(path);
+    let error = read_land(&mut s, finished).unwrap_err();
+    assert!(error.contains("the verified TIFF header is no longer current"), "{error}");
+    assert!(s.map().layers.is_empty());
+
+    let finished = read(&mut s);
+    read_land(&mut s, finished).unwrap();
+    assert!(raster(&s, "grid").tiled);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_data_does_not_fall_back_after_the_tiff_or_pam_changes_during_the_hold() {
+    use rustgis_data::progress::{self, Probe};
+    use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct ChangeSource {
+        image: std::path::PathBuf,
+        sidecar: bool,
+        changed: AtomicBool,
+    }
+    impl Probe for ChangeSource {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {
+            if !self.changed.swap(true, Ordering::Relaxed) {
+                if self.sidecar {
+                    std::fs::write(self.image.with_extension("tif.aux.xml"), "<PAMDataset/>").unwrap();
+                } else {
+                    std::fs::OpenOptions::new().append(true).open(&self.image).unwrap().write_all(&[0]).unwrap();
+                }
+            }
+        }
+    }
+
+    let folder = dir("change-during-hold");
+    let _held = HeldWhole::at(1);
+    for (name, sidecar) in [("pam", true), ("tiff", false)] {
+        let image = folder.join(format!("{name}.tif"));
+        std::fs::write(&image, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let probe = Arc::new(ChangeSource { image: image.clone(), sidecar, changed: AtomicBool::new(false) });
+        let mut session = Session::new(Project::default());
+        let params = json!({"path":image});
+        let result = {
+            let _probe = progress::install(Some(probe.clone()));
+            session.run("layer.addData", &params)
+        };
+        assert!(probe.changed.load(Ordering::Relaxed));
+        let error = result.unwrap_err();
+        assert!(error.contains("Use Reload Data, then retry"), "{error}");
+        assert!(session.map().layers.is_empty());
+        session.run("layer.addData", &params).unwrap();
+        assert!(raster(&session, name).tiled);
+        crate::render::rustgis_tiles::cog::forget_local_file(image.to_str().unwrap());
+    }
+}
+
+/// A project keeps the file as a file (nothing says it is read in place), and reads it in place
+/// again as it opens, as long as it is still too large to hold whole.
+#[test]
+fn a_project_keeps_a_tiled_file_as_a_file_and_reads_it_in_place_again() {
+    let d = dir("project");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let project = d.join("checks.rgis");
+    s.run("project.save", &json!({"path": project.display().to_string()})).unwrap();
+    let text = std::fs::read_to_string(&project).unwrap();
+    assert!(!text.contains("in_place") && !text.contains("tiled"), "saved as a file: {text}");
+    let mut opened = Session::new(Project::default());
+    opened.run("project.open", &json!({"path": project.display().to_string()})).unwrap();
+    let rl = raster(&opened, "checks");
+    assert!(rl.tiled, "read in place again");
+    assert_eq!(rl.data.as_ref().map(|r| (r.width, r.overview)), Some((512, Some((1024, 1024)))));
+    // Reload Data reads it in place again too, not whole.
+    opened.run("layer.reloadData", &json!({"layer": "checks"})).unwrap();
+    let rl = raster(&opened, "checks");
+    assert!(rl.tiled, "reloaded in place");
+    assert_eq!(rl.data.as_ref().map(|r| (r.width, r.overview)), Some((512, Some((1024, 1024)))));
+}
+
+/// A geoprocessing tool reads the file, not the overview the layer holds: Zonal Statistics over
+/// the whole image counts each of its 1024 × 1024 pixels.
+#[test]
+fn a_tool_reads_a_tiled_file_at_its_full_size() {
+    let d = dir("tool");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let zone = d.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[9.9, 44.9], [11.1, 44.9], [11.1, 46.1], [9.9, 46.1], [9.9, 44.9]]]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+    let r = s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}})).unwrap();
+    let out = &s.map().layer_by_name("stats").unwrap_or_else(|| panic!("{r}")).dataset;
+    let names: Vec<&str> = out.fields.iter().map(|f| f.name.as_str()).collect();
+    let count = names.iter().position(|n| n.ends_with("_count")).unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "every pixel of the file, not of its overview: {names:?}");
+}
+
+/// A tiled layer whose pixels are gone (its read failed) refuses a tool by its name and the read's
+/// error, not in words naming neither.
+#[test]
+fn a_tool_over_a_tiled_layer_without_pixels_says_which_and_why() {
+    let d = dir("tool-gone");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let id = s.map().layer_by_name("checks").unwrap().id;
+    let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    rl.data = None;
+    rl.error = Some("the disk went away".into());
+    let zone = d.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[9.9, 44.9], [11.1, 44.9], [11.1, 46.1], [9.9, 46.1], [9.9, 44.9]]]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+    let e =
+        s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}})).unwrap_err();
+    assert!(e.contains("checks") && e.contains("the disk went away"), "{e}");
+}
+
+/// A file that fits is held whole. A larger file can read its PAM metadata in place.
+#[test]
+fn a_file_that_fits_is_held_whole_and_a_larger_file_can_use_pam_in_place() {
+    let d = dir("whole");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(!raster(&s, "checks").tiled);
+    assert!(!said(&s, mark).iter().any(|n| n.contains("read in place")), "{:?}", said(&s, mark));
+    std::fs::write(
+        format!("{path}.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Description>Checks</Description></PAMRasterBand></PAMDataset>"#,
+    )
+    .unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let layer = raster(&s, "checks");
+    assert!(layer.tiled);
+    assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Checks");
+}
+
+/// A large tiled file whose header reports a loss (here a geographic system without an EPSG
+/// code, read as WGS 84) is held whole, not read in place, and says its loss; the clean case is
+/// `a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in`.
+#[test]
+fn a_large_tiled_file_with_a_lossy_header_is_held_whole_and_says_so() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let d = dir("lossy");
+    let path = d.join("lossy.tif");
+    std::fs::write(&path, example_with(&Example { size: 1024, tile: 512, no_epsg: true, ..Example::default() })).unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!raster(&s, "lossy").tiled, "a lossy header keeps it whole");
+    let said = said(&s, mark);
+    assert!(!said.iter().any(|n| n.contains("read in place")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("read as longitude/latitude on WGS 84")), "{said:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_band_records_are_reported_before_admission() {
+    let folder = dir("unsupported-pam-band");
+    let _held = HeldWhole::at(512);
+    let code = rustgis_data::loss::LossCode::DroppedValue;
+    for (name, interpretation, tiled, expected_loss) in [
+        ("unsupported", "Unrecognized", false, Some("unsupported PAM band record")),
+        ("supported", "Gray", true, None),
+        ("mismatch", "Alpha", true, Some("colour interpretation")),
+    ] {
+        let path = folder.join(format!("{name}.tif"));
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        std::fs::write(
+            path.with_extension("tif.aux.xml"),
+            format!(
+                "<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description><ColorInterp>{interpretation}</ColorInterp></PAMRasterBand></PAMDataset>"
+            ),
+        )
+        .unwrap();
+        let mut session = Session::new(Project::default());
+        let mark = session.notice_mark();
+        session.run("layer.addData", &json!({"path":path})).unwrap();
+        let layer = raster(&session, name);
+        assert_eq!(layer.tiled, tiled, "{name}");
+        assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(expected_loss.is_some()), "{name}");
+        if let Some(text) = expected_loss {
+            assert!(notices.iter().any(|n| n.loss() == Some(code) && n.text.contains(text)), "{notices:?}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cog_window_applies_the_local_sidecar() {
+    use crate::cmd::layer::{WindowAsked, read_window_raster};
+    use rustgis_data::raster::{
+        RgbChannel,
+        cog::{Example, example_with},
+    };
+    let folder = dir("window-pam");
+    let path = folder.join("scene.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, wavelengths: true, ..Example::default() })).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>Near infrared</Description><Metadata domain="IMAGERY"><MDI key="CENTRAL_WAVELENGTH_UM">0.81</MDI></Metadata></PAMRasterBand>
+        <PAMRasterBand band="2"><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><ColorInterp>Red</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="4"><ColorInterp>Green</ColorInterp></PAMRasterBand>
+    </PAMDataset>"#).unwrap();
+    let read =
+        read_window_raster(&WindowAsked::of(path.to_str().unwrap(), [10.0, 45.0, 10.5, 45.5], None, 4), &Default::default()).unwrap();
+    let whole = rustgis_data::raster::read_path(&path).unwrap();
+    let band_metadata = |r: &Raster| r.bands.iter().map(|b| (b.name.clone(), b.wavelength, b.rgb_channel)).collect::<Vec<_>>();
+    assert_eq!(band_metadata(&read.raster), band_metadata(&whole), "window uses the same band metadata as the whole file");
+    assert_eq!(read.raster.bands[0].name, "Near infrared");
+    assert_eq!(read.raster.bands[0].wavelength, Some(810.0));
+    assert_eq!(read.raster.bands[1].rgb_channel, Some(RgbChannel::Blue));
+}
+
+/// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
+/// reads the file, and a plugin's reads the overview the layer holds and says so. A layer held
+/// whole is read as it is, with nothing said. A suite tool's: below.
+#[test]
+fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
+    use crate::cmd::gp::{Tiled, tiled_inputs};
+    let d = dir("kinds");
+    let path = checkerboard(&d);
+    let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "zonalStats").unwrap();
+    let params = json!({"raster": "checks", "polygons": "zone"});
+    let read = |s: &Session, tiled: Tiled| {
+        let mut messages = Vec::new();
+        let read = tiled_inputs(s.map(), Some(spec), &params, tiled, &mut messages, &mut Vec::new(), &mut Vec::new()).unwrap();
+        (read.get("checks").map(|r| (r.width, r.overview)), messages)
+    };
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    assert_eq!(read(&s, Tiled::File), (Some((1024, None)), Vec::new()), "the full image, as it fits");
+    let (none, said) = read(&s, Tiled::Overview);
+    assert_eq!(none, None, "the layer's own overview is read");
+    assert_eq!(
+        said,
+        [
+            "read as the layer holds it, as plugin tools don't read a raster read in place from its file: checks at the 512 × 512 overview of the 1024 × 1024 raster it holds"
+        ]
+    );
+    // Held whole: nothing read again, nothing said.
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(read(&whole, Tiled::Overview), (None, Vec::new()));
+}
+
+/// A suite tool (`geolibre`), which stages a raster layer read in place by its file's path,
+/// neither reads it nor says anything; it would stage the held overview of a file no longer
+/// there, so that is refused.
+#[cfg(feature = "geolibre")]
+#[test]
+fn a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there() {
+    use crate::cmd::gp::{Tiled, tiled_inputs};
+    // The suite's tools are global: loaded in a process of its own.
+    if isolate_process_test("tests::tiled_files::a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there") {
+        return;
+    }
+    let d = dir("suite");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let staged = |s: &Session, messages: &mut Vec<String>| {
+        tiled_inputs(s.map(), Some(spec), &json!({"raster": "checks"}), Tiled::ByPath, messages, &mut Vec::new(), &mut Vec::new())
+    };
+    let mut said = Vec::new();
+    assert!(staged(&s, &mut said).unwrap().is_empty() && said.is_empty(), "{said:?}");
+    let moved = d.join("moved.tif");
+    std::fs::rename(&path, &moved).unwrap();
+    let e = staged(&s, &mut Vec::new()).unwrap_err();
+    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
+    std::fs::rename(&moved, &path).unwrap();
+}
+
+/// A batch reads a raster file read in place once for its items (kept only while it runs), and
+/// each item reads the file, not the overview the layer holds: Zonal Statistics batched over two
+/// zone layers counts every pixel of the file in each.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batch_over_a_tiled_file_reads_the_file_for_each_item() {
+    let d = dir("batch");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let box_around = r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+        "geometry": {"type": "Polygon", "coordinates": [[[9.9, 44.9], [11.1, 44.9], [11.1, 46.1], [9.9, 46.1], [9.9, 44.9]]]}}]}"#;
+    for name in ["one", "two"] {
+        let zone = d.join(format!("{name}.geojson"));
+        std::fs::write(&zone, box_around).unwrap();
+        s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": name})).unwrap();
+    }
+    let reads = || crate::cmd::gp::TILED_READS.with(std::cell::Cell::get);
+    let before = reads();
+    let p = json!({"tool": "zonalStats", "inputs": ["one", "two"], "param": "polygons", "params": {"raster": "checks"}, "outputPattern": "{input}_stats"});
+    let r = s.run("gp.batch", &p).unwrap();
+    assert_eq!(reads() - before, 1, "the file read once for both items");
+    assert!(!crate::cmd::gp::batch_reads_kept(), "nothing kept once the batch ends");
+    // Outside a batch, each run reads the file again: nothing is kept between runs.
+    let before = reads();
+    for out in ["again_1", "again_2"] {
+        s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "one", "output": out}})).unwrap();
+    }
+    assert_eq!(reads() - before, 2);
+    for name in ["one_stats", "two_stats"] {
+        let out = &s.map().layer_by_name(name).unwrap_or_else(|| panic!("no {name}: {r}")).dataset;
+        let count = out.fields.iter().position(|f| f.name.ends_with("_count")).unwrap();
+        assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "{name}");
+    }
+}
+
+/// Original image grids read a tiled file's own grid, as for a file held whole: its overview
+/// records the file's revision, which the grid read is checked against, and a file written again
+/// since is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_original_image_grid_reads_a_tiled_files_grid() {
+    let d = dir("grid");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    crate::image_grid::read(raster(&s, "checks")).unwrap();
+    // Written again (the same bytes, a new file): the revision the overview came from is gone.
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let e = crate::image_grid::read(raster(&s, "checks")).err().unwrap_or_default();
+    assert!(e.contains("changed since its pixels were loaded"), "{e}");
+}
+
+/// A command that makes a raster reads the file, not the overview the layer holds, as it runs
+/// where the caller waits and as the app runs it on another thread: an index over the file has
+/// its 1024 × 1024 pixels, and a resample by 2 of it 512 × 512. Two criteria of a suitability on
+/// the same layer read its file once. The full image fits, so nothing is said of an overview.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_command_that_makes_a_raster_reads_a_tiled_file_at_its_full_size() {
+    use crate::cmd::workflows::{raster_land, raster_start};
+    let d = dir("made");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let size = |s: &Session, name: &str| raster(s, name).data.as_ref().map(|r| (r.width, r.height, r.overview));
+    let mark = s.notice_mark();
+    s.run("raster.index", &json!({"layer": "checks", "index": "ndvi", "red": 1, "nir": 2, "name": "index"})).unwrap();
+    assert_eq!(size(&s, "index"), Some((1024, 1024, None)), "where the caller waits");
+    // As the app runs it: started here, made by the run (on its own thread in the app; on this
+    // one here), added when run again.
+    let p = json!({"layer": "checks", "operation": "resample", "factor": 2, "name": "halved"});
+    let run = raster_start(&mut s, "raster.process", &p).unwrap();
+    let id = run.id;
+    let made = run.run(&rustgis_analysis::control::Control::new()).unwrap();
+    assert!(raster_land(&mut s, id, made).unwrap());
+    s.run("raster.process", &json!({"ran": id})).unwrap();
+    assert_eq!(size(&s, "halved"), Some((512, 512, None)), "made by the run");
+    let reads = || crate::cmd::gp::TILED_READS.with(std::cell::Cell::get);
+    let before = reads();
+    let criterion = json!({"layer": "checks", "ranges": [[0, 255, 1]]});
+    s.run("analysis.suitability", &json!({"criteria": [criterion, criterion], "name": "suits"})).unwrap();
+    assert_eq!(reads() - before, 1, "the file read once for the run");
+    assert_eq!(size(&s, "suits"), Some((1024, 1024, None)));
+    let notes = said(&s, mark);
+    assert!(!notes.iter().any(|n| n.contains("finest level") || n.contains("rounded")), "{notes:?}");
+}
+
+/// A run whose work panics leaves nothing of its reads behind: on the same thread afterwards, a
+/// command's input outside a run is the overview the layer holds, not its file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_run_that_panics_reads_no_file_after_it() {
+    use crate::cmd::workflows::{Input, reading_files};
+    let d = dir("panic");
+    let path = checkerboard(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let input = Input::of(&s, "checks").unwrap();
+    let mut within = 0;
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reading_files("Indices", || {
+            within = input.read().unwrap().width;
+            panic!("the work failed");
+        })
+    }));
+    assert!(ran.is_err());
+    assert_eq!(within, 1024, "the file, within the run");
+    assert_eq!(input.read().unwrap().width, 512, "the overview the layer holds, after the run");
+}
+
+/// A 1000-pixel RGB tiled GeoTIFF over 10°–11° E, 45°–46° N, its pixels a thousandth of a degree
+/// (which binary fractions don't hold exactly, so a window found from another origin can round
+/// another way), with its 500 overview: values vary across, down, and pixel by pixel.
+fn thousandths(dir: &std::path::Path) -> String {
+    const N: u32 = 1000;
+    let at = |f: fn(u32, u32) -> f32| (0..N * N).map(|i| f(i % N, i / N)).collect::<Vec<f32>>();
+    let bands = vec![at(|x, y| ((x * 7 + y * 13) % 256) as f32), at(|x, _| (x / 4) as f32), at(|_, y| (y / 4) as f32)];
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let r = Raster::new("checks", N, N, bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "UInt8").unwrap();
+    let path = dir.join("checks.tif");
+    let info = rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    assert_eq!(info.levels, vec![(N, N), (N / 2, N / 2)], "the fixture's levels");
+    path.display().to_string()
+}
+
+/// Clip by extent of a layer read in place reads only the part of its file under the extent
+/// (#2865): the clip is the one made of the file held whole, to the pixel, and the file isn't
+/// read whole for it. Reloading a replaced file admits its new grid before clipping it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
+    let d = dir("clip");
+    let path = thousandths(&d);
+    let clip = |extent: [f64; 4]| json!({"layer": "checks", "operation": "clip", "extent": extent, "name": "clip"});
+    // The same clip of the file held whole, as a file this size is.
+    let whole = |extent: [f64; 4]| {
+        // Held whole, whatever limit this thread has set meanwhile.
+        let limit = HELD_WHOLE.with(|c| c.replace(None));
+        let mut whole = Session::new(Project::default());
+        whole.run("layer.addData", &json!({"path": path})).unwrap();
+        assert!(!raster(&whole, "checks").tiled);
+        whole.run("raster.process", &clip(extent)).unwrap();
+        HELD_WHOLE.with(|c| c.set(limit));
+        raster(&whole, "clip").data.clone().unwrap()
+    };
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let reads = || crate::cmd::gp::TILED_READS.with(std::cell::Cell::get);
+    let extents =
+        [[10.3, 45.55, 10.42, 45.9], [10.123, 45.456, 10.789, 45.9], [10.007, 45.003, 10.509, 45.611], [10.25, 45.5, 10.5, 45.75]];
+    for extent in extents {
+        let (before, mark) = (reads(), s.notice_mark());
+        s.run("layer.remove", &json!({"layer": "clip"})).ok();
+        s.run("raster.process", &clip(extent)).unwrap();
+        assert_eq!(reads(), before, "the file isn't read whole");
+        let (got, want) = (raster(&s, "clip").data.clone().unwrap(), whole(extent));
+        assert_eq!(got.overview, None, "{extent:?}: at the file's full size");
+        assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform), "{extent:?}");
+        for (g, w) in got.bands.iter().zip(&want.bands) {
+            assert!(g.data == w.data, "{extent:?}: band {}", g.name);
+        }
+        let notes = said(&s, mark);
+        assert!(!notes.iter().any(|n| n.contains("finest level")), "{notes:?}");
+    }
+    // A part too large for what the run holds is read from an overview, and said, with its size.
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(40_000)));
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer": "clip"})).ok();
+    s.run("raster.process", &clip([10.3, 45.55, 10.42, 45.9])).unwrap();
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
+    let got = raster(&s, "clip").data.clone().unwrap();
+    assert_eq!((got.width, got.height), (60, 176), "the part at the 500 overview");
+    let notes = said(&s, mark);
+    let note = "Process: read at the finest level each can hold: checks at its 500 × 500 overview of the 1000 × 1000 raster, a 62 × 177 part of it";
+    assert!(notes.iter().any(|n| n == note), "{notes:?}");
+    // An externally replaced source requires reload before clipping the new file.
+    const N: u32 = 1000;
+    let band = (0..N * N).map(|i| (i % 251) as f32).collect::<Vec<_>>();
+    let shifted = Raster::new(
+        "checks",
+        N,
+        N,
+        vec![band.clone(), band.clone(), band],
+        GeoTransform { origin_x: 10.05, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 },
+        Crs::LonLat,
+        None,
+        ColorHint::Rgb { alpha: false },
+        "UInt8",
+    )
+    .unwrap();
+    rustgis_data::raster::cogwrite::write_file(&shifted, 0, std::path::Path::new(&path)).unwrap();
+    let extent = [10.3, 45.55, 10.42, 45.9];
+    s.run("layer.remove", &json!({"layer": "clip"})).ok();
+    let before = reads();
+    let error = s.run("raster.process", &clip(extent)).unwrap_err();
+    assert!(error.contains("Reload Data"), "{error}");
+    assert_eq!(reads(), before);
+    assert!(s.map().layer_by_name("clip").is_none());
+    s.run("layer.reloadData", &json!({"layer":"checks"})).unwrap();
+    s.run("raster.process", &clip(extent)).unwrap();
+    let (got, want) = (raster(&s, "clip").data.clone().unwrap(), whole(extent));
+    assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
+    assert!(got.bands[0].data == want.bands[0].data, "the clip is of the file as it is now");
+}
+
+/// Holds files whole for a cell-by-cell command up to `max` samples on this thread while it
+/// lives ([`crate::cmd::in_blocks::BLOCKS_PAST`]), then as before.
+struct BlocksPast;
+
+impl BlocksPast {
+    fn at(max: usize) -> BlocksPast {
+        crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(Some(max)));
+        BlocksPast
+    }
+}
+
+impl Drop for BlocksPast {
+    fn drop(&mut self) {
+        crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(None));
+    }
+}
+
+/// Band math that reads another layer reads its own layer whole: over a file too large for that
+/// at its full size, it is refused with what to do, rather than run on an overview's coarser grid.
+/// So is one whose other layers, read whole, don't fit together.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
+    let d = dir("bandmath-extras");
+    let path = thousandths(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "other"})).unwrap();
+    let _blocks = BlocksPast::at(900_000);
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "out"});
+    let e = s.run("raster.function", &p).unwrap_err();
+    assert!(e.contains("too large to read whole") && e.contains("clip"), "{e}");
+    assert!(s.map().layer_by_name("out").is_none());
+    drop(_blocks);
+    // The other layers, read whole and kept for the run, must fit together before the first is
+    // read: one file layer fits, three of them don't, each refused before reading.
+    let _blocks = BlocksPast::at(6_000_000);
+    s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "out"});
+    let e = s.run("raster.function", &p).unwrap_err();
+    assert!(e.contains("the other layers this expression reads") && e.contains("clip"), "{e}");
+    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "one"})).unwrap();
+    assert!(s.map().layer_by_name("one").is_some());
+}
+
+/// Indices over a layer read in place whose file is too large to read whole at its full size run
+/// a block at a time (#2865): the result is the index of the file held whole, pixel for pixel, at
+/// its full size. One too large to hold is written to a tiled GeoTIFF in the project's results
+/// folder, which the new layer reads in place and another command can read at once, and said; the
+/// Assistant asks before such a run, as it writes a file. A run cancelled at any of its checks, or
+/// never added, leaves nothing behind, the folder included, and one run again makes it. A result
+/// that fits is held, with no file. A script step that can't be stopped is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
+    use crate::cmd::workflows::{raster_abandon, raster_land, raster_start};
+    use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("blocks");
+    let path = thousandths(&d);
+    let ndvi = json!({"layer": "checks", "index": "ndvi", "red": 1, "nir": 2, "name": "index"});
+    // The index of the file held whole.
+    let want = {
+        let mut whole = Session::new(Project::default());
+        whole.run("layer.addData", &json!({"path": path})).unwrap();
+        whole.run("raster.index", &ndvi).unwrap();
+        raster(&whole, "index").data.clone().unwrap()
+    };
+    let same = |got: &Raster, why: &str| {
+        assert_eq!((got.width, got.height, got.transform, got.nodata), (want.width, want.height, want.transform, want.nodata), "{why}");
+        assert!(got.bands[0].data == want.bands[0].data, "{why}: the index of the file held whole");
+    };
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let folder = d.join("Survey.rgis.data");
+    {
+        // Read in blocks, but a result of a million pixels fits: held, with no file.
+        let _blocks = BlocksPast::at(1_000_000);
+        let mark = s.notice_mark();
+        s.run("raster.index", &ndvi).unwrap();
+        let rl = raster(&s, "index");
+        assert!(!rl.tiled && rl.path.is_none(), "held, with no file");
+        same(rl.data.as_ref().unwrap(), "held");
+        assert!(!folder.exists(), "no folder for a result held");
+        assert!(!said(&s, mark).iter().any(|n| n.contains("written to")));
+        s.run("layer.remove", &json!({"layer": "index"})).unwrap();
+    }
+    let _blocks = BlocksPast::at(900_000);
+    // The Assistant asks before a run that writes a file.
+    let scope = Scope::assistant(7, std::sync::Arc::new(Live));
+    assert!(matches!(s.review(&scope, &Call::command("raster.index", ndvi.clone())), Outcome::NeedsApproval(_)));
+    // A script step on the app's window thread is refused, with what to do.
+    let script = format!("raster.index {ndvi}");
+    s.on_window_thread = true;
+    let e = s.run("script.run", &json!({"script": script})).unwrap_err();
+    s.on_window_thread = false;
+    assert!(e.contains("a block at a time") && e.contains("run it on its own"), "{e}");
+    let run = |s: &mut Session, p: &serde_json::Value, control: &std::sync::Arc<rustgis_analysis::control::Control>| {
+        let run = raster_start(s, "raster.index", p).unwrap();
+        let id = run.id;
+        (id, run.run(control))
+    };
+    let count = rustgis_analysis::control::Control::cancelled_at_look(u64::MAX);
+    let (id, made) = run(&mut s, &ndvi, &count);
+    let looks = count.looked();
+    assert!(looks > 6, "{looks} checks: it looks at Cancel between its blocks");
+    // Made but never added: its file and the folder made for it go with it.
+    drop(made);
+    raster_abandon(&mut s, id);
+    assert!(!folder.exists(), "a result never added left {folder:?}");
+    // Cancelled at its checks (a spread of them, and its last ones): nothing left. Its threads
+    // share the count, so a run can end with fewer checks than the count's: one that never got to
+    // check `n` makes its result, which goes when it isn't added.
+    let checks: std::collections::BTreeSet<u64> =
+        (1..=looks).step_by((looks as usize / 64).max(1)).chain(looks.saturating_sub(10)..=looks).collect();
+    for n in checks {
+        let control = rustgis_analysis::control::Control::cancelled_at_look(n);
+        let (id, made) = run(&mut s, &ndvi, &control);
+        match made {
+            Err(e) => assert!(e.starts_with("Indices was cancelled"), "check {n}: {e}"),
+            Ok(m) => {
+                assert!(control.looked() < n, "check {n} of {}: not cancelled", control.looked());
+                drop(m);
+            }
+        }
+        raster_abandon(&mut s, id);
+        assert!(!folder.exists(), "check {n}: left {folder:?}");
+    }
+    // Run to the end, and added as the app adds it.
+    let mark = s.notice_mark();
+    let (id, made) = run(&mut s, &ndvi, &rustgis_analysis::control::Control::new());
+    assert!(raster_land(&mut s, id, made.unwrap()).unwrap());
+    let v = s.run("raster.index", &json!({"ran": id})).unwrap();
+    let file = folder.join("index.tif");
+    assert_eq!(v["path"], json!(file.display().to_string()));
+    let rl = raster(&s, "index");
+    assert!(rl.tiled, "the result is read in place from its file");
+    assert_eq!(rl.path.as_deref(), Some(file.display().to_string().as_str()));
+    // It holds the overview the writer keeps (`in_blocks::OVERVIEW_SAMPLES`, lowered in tests; in a
+    // release build the reader picks the same one, both being `2 << 20`).
+    assert_eq!(rl.data.as_ref().map(|r| (r.width, r.overview)), Some((500, Some((1000, 1000)))));
+    same(&rustgis_data::raster::read_path(&file).unwrap(), "written");
+    let notes = said(&s, mark);
+    assert!(
+        notes.iter().any(|n| n.contains("a block at a time") && n.contains("1000 × 1000") && n.contains("Survey.rgis.data")),
+        "{notes:?}"
+    );
+    // The result read in place feeds another run at once, a block at a time too.
+    let again = json!({"layer": "index", "index": "ndvi", "red": 1, "nir": 1, "name": "again"});
+    let (id, made) = run(&mut s, &again, &rustgis_analysis::control::Control::new());
+    assert!(raster_land(&mut s, id, made.unwrap()).unwrap());
+    s.run("raster.index", &json!({"ran": id})).unwrap();
+    assert!(folder.join("again.tif").is_file());
+    // Made again, it takes a name of its own.
+    let (id, made) = run(&mut s, &ndvi, &rustgis_analysis::control::Control::new());
+    assert!(raster_land(&mut s, id, made.unwrap()).unwrap());
+    s.run("raster.index", &json!({"ran": id})).unwrap();
+    assert!(folder.join("index 2.tif").is_file());
+    // A script step off any window (the command line's, Python's) runs it.
+    let scripted = json!({"layer": "checks", "index": "ndvi", "red": 1, "nir": 2, "name": "scripted"});
+    s.run("script.run", &json!({"script": format!("raster.index {scripted}")})).unwrap();
+    assert!(folder.join("scripted.tif").is_file());
+}
+
+/// Notices count affected output cells, not missing samples or skipped centre cells.
+#[test]
+fn terrain_functions_report_clamped_edges_and_filled_nodata_neighbours() {
+    let d = dir("terrain-edge-notes");
+    let path = d.join("height.tif");
+    let mut heights = vec![10.0; 25];
+    heights[12] = -9999.0;
+    let dem = Raster::new(
+        "height",
+        5,
+        5,
+        vec![heights],
+        GeoTransform { origin_x: 0.0, origin_y: 5.0, pixel_width: 1.0, pixel_height: -1.0 },
+        Crs::WebMercator,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    std::fs::write(&path, rustgis_data::raster::geotiff::write(&dem, 0).unwrap()).unwrap();
+    for function in ["slope", "aspect", "hillshade"] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        let mark = s.notice_mark();
+        s.run("raster.function", &json!({"layer": "height", "function": function, "name": "out"})).unwrap();
+        let notes = said(&s, mark);
+        let edge = notes.iter().filter(|n| n.contains("clamped") && n.contains("neighbour")).collect::<Vec<_>>();
+        assert_eq!(edge.len(), 1, "{function}: {notes:?}");
+        assert!(edge[0].contains("16 output cells"), "{}", edge[0]);
+        assert!(edge[0].contains("8 output cells"), "{}", edge[0]);
+        assert!(edge[0].contains(function), "{}", edge[0]);
+    }
+}
+
+/// A missing centre at four block corners must be counted once for the kept outputs,
+/// not once per read margin. A chained stage also says when its margin counts are bounds.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn terrain_notices_and_pixels_agree_across_block_margins() {
+    let d = dir("terrain-block-notes");
+    let path = d.join("height.tif");
+    let (w, h) = (1025, 1025);
+    let mut values = vec![10.0; (w * h) as usize];
+    values[511 * w as usize + 383] = -9999.0;
+    let dem = Raster::new(
+        "height",
+        w,
+        h,
+        vec![values],
+        GeoTransform { origin_x: 0.0, origin_y: h as f64, pixel_width: 1.0, pixel_height: -1.0 },
+        Crs::WebMercator,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let info = rustgis_data::raster::cogwrite::write_file(&dem, 0, &path).unwrap();
+    assert_eq!(info.levels, vec![(1025, 1025), (513, 513), (257, 257)]);
+    for (command, p) in [
+        ("raster.function", json!({"layer": "height", "function": "slope", "name": "out"})),
+        ("raster.functionChain", json!({"layer": "height", "steps": [{"function": "slope"}, {"function": "slope"}], "name": "out"})),
+    ] {
+        let mut whole = Session::new(Project::default());
+        whole.run("layer.addData", &json!({"path": path})).unwrap();
+        let mark = whole.notice_mark();
+        whole.run(command, &p).unwrap();
+        let want = raster(&whole, "out").data.clone().unwrap();
+        let whole_notes: Vec<_> = said(&whole, mark).into_iter().filter(|n| n.contains("clamped boundary")).collect();
+        // Nine padded 512-pixel tiles exceed the reader's overview budget; the
+        // 513-pixel overview fits. Planning budgets input at 8 bytes per sample,
+        // while its Float32 output still fits this threshold.
+        let (_held, _blocks) = (HeldWhole::at(1000), BlocksPast::at(1_100_000));
+        let mut blocked = Session::new(Project::default());
+        blocked.run("layer.addData", &json!({"path": path})).unwrap();
+        assert!(raster(&blocked, "height").tiled);
+        assert_eq!(raster(&blocked, "height").data.as_ref().unwrap().overview, Some((w, h)));
+        let mark = blocked.notice_mark();
+        let reads = crate::cmd::gp::TILED_READS.with(std::cell::Cell::get);
+        blocked.run(command, &p).unwrap();
+        assert_eq!(crate::cmd::gp::TILED_READS.with(std::cell::Cell::get), reads, "{command}: no whole-file fallback");
+        let got = raster(&blocked, "out").data.as_ref().unwrap();
+        assert_eq!(got.bands[0].data, want.bands[0].data, "{command}");
+        let notes: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("clamped boundary")).collect();
+        assert_eq!(notes.len(), whole_notes.len(), "{command}: {notes:?}");
+        if command == "raster.function" {
+            assert_eq!(notes, whole_notes);
+            assert!(
+                notes[0].contains("4096 output cells used clamped") && notes[0].contains("8 output cells used the centre"),
+                "{notes:?}"
+            );
+        } else {
+            assert_eq!(notes.len(), 2);
+            assert!(notes[0].contains("at most") && notes[0].contains("repeated intermediate tile margins"), "{notes:?}");
+            assert_eq!(notes[1], whole_notes[1], "the last stage counts only kept outputs");
+        }
+    }
+}
+
+/// Cells a chain's band math leaves past the range of 32-bit floats are said in one notice for
+/// the run, with a count: exact when the raster is read whole, and qualified "at most" when it is
+/// read a block at a time after a step over neighbours, whose margins later steps count again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
+    // 10^37, then 10^37 · 100 = 10^39: past the range. 1 · 10^37 fits, and 10^37 · 1000 doesn't.
+    let big = format!("1{}", "0".repeat(37));
+    let d = dir("past-f32-chain");
+    let small = d.join("small.tif");
+    let mut values = vec![1.0f32; 25];
+    for v in values.iter_mut().step_by(2) {
+        *v = 100.0;
+    }
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 5.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("small", 5, 5, vec![values], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&small, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": small})).unwrap();
+    let steps = json!([{"function": "bandMath", "expression": format!("b1 * {big}")}, {"function": "bandMath", "expression": "b1 * 1000"}]);
+    let mark = s.notice_mark();
+    s.run("raster.functionChain", &json!({"layer": "small", "steps": steps, "name": "out"})).unwrap();
+    let past: Vec<_> = said(&s, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    // 13 cells in the first step, the other 12 in the second: one notice for all 25.
+    assert_eq!(past.len(), 1, "{past:?}");
+    assert!(past[0].contains("25 cells past the range") && !past[0].contains("at most"), "{past:?}");
+    // A chain that fits says nothing of it.
+    let mark = s.notice_mark();
+    s.run("raster.functionChain", &json!({"layer": "small", "steps": [{"function": "bandMath", "expression": "b1 * 2"}], "name": "fits"}))
+        .unwrap();
+    assert!(said(&s, mark).iter().all(|n| !n.contains("32-bit floats")), "{:?}", said(&s, mark));
+
+    // A slope, then band math past the range, over a file read a block at a time.
+    let path = d.join("height.tif");
+    let (w, h) = (1025, 1025);
+    let dem = Raster::new(
+        "height",
+        w,
+        h,
+        vec![vec![10.0; (w * h) as usize]],
+        GeoTransform { origin_x: 0.0, origin_y: h as f64, pixel_width: 1.0, pixel_height: -1.0 },
+        Crs::WebMercator,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    rustgis_data::raster::cogwrite::write_file(&dem, 0, &path).unwrap();
+    let p = json!({"layer": "height", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": format!("(b1 + 1) * {big} * 1000")}], "name": "out"});
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    let mark = whole.notice_mark();
+    whole.run("raster.functionChain", &p).unwrap();
+    let exact: Vec<_> = said(&whole, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    assert_eq!(exact.len(), 1, "{exact:?}");
+    assert!(!exact[0].contains("at most"), "{exact:?}");
+    let (_held, _blocks) = (HeldWhole::at(1000), BlocksPast::at(1_100_000));
+    let mut blocked = Session::new(Project::default());
+    blocked.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&blocked, "height").tiled);
+    let mark = blocked.notice_mark();
+    blocked.run("raster.functionChain", &p).unwrap();
+    let bounded: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    assert_eq!(bounded.len(), 1, "{bounded:?}");
+    assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_companions_reserve_streamed_output_names_until_installation() {
+    use std::io::Write;
+
+    let folder = dir("streamed-pam-reservation");
+    let prior = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+    let long = folder.join("streamed.tif.aux.xml");
+    let short = folder.join("streamed 2.aux.xml");
+    std::fs::write(&long, prior).unwrap();
+    std::fs::write(&short, prior).unwrap();
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&folder, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(path, folder.join("streamed 3.tif"));
+    let late = path.with_extension("tif.aux.xml");
+    std::fs::write(&late, prior).unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+    assert!(error.contains(".aux.xml") && error.contains("retry"), "{error}");
+    assert!(!path.exists());
+    assert!(session.map().layer_by_name("streamed").is_none());
+    for sidecar in [long, short, late] {
+        assert_eq!(std::fs::read_to_string(sidecar).unwrap(), prior);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_companions_prevent_installation_of_non_tiled_outputs() {
+    let folder = dir("non-tiled-pam-reservation");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    for (name, linked) in [("linked", true), ("embedded", false)] {
+        let path = folder.join(format!("{name}.tif"));
+        let stage = || {
+            let data = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), name).unwrap();
+            let layer = if linked {
+                rustgis_map::RasterLayer::from_path(data, path.display().to_string())
+            } else {
+                rustgis_map::RasterLayer::from_written(data, format!("{name}.tif"), bytes.clone())
+            };
+            let file = rustgis_data::io::stage_atomic(&path, &bytes).unwrap();
+            crate::cmd::workflows::made_layer(name.into(), layer, None, None).committing(file, Vec::new())
+        };
+        let made = stage();
+        let companion = path.with_extension("tif.aux.xml");
+        let pam = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+        std::fs::write(&companion, pam).unwrap();
+        let mut session = Session::new(Project::default());
+        let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+        assert!(error.contains("an .aux.xml sidecar appeared during writing"), "{error}");
+        assert!(!path.exists());
+        assert!(session.map().layer_by_name(name).is_none());
+        assert_eq!(std::fs::read_to_string(&companion).unwrap(), pam);
+
+        std::fs::remove_file(companion).unwrap();
+        crate::cmd::workflows::add_made(&mut session, stage()).unwrap();
+        let output = raster(&session, name);
+        assert!(path.is_file());
+        if linked {
+            output.data.as_ref().unwrap().check_original_file(&path).unwrap();
+        } else {
+            assert!(output.embedded.is_some());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_snapshot_gives_the_same_grid_to_local_overview_original_and_partial_reads() {
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::{Part, read_displayed_tiff, read_path, read_path_part};
+
+    let dir = dir("pam-snapshot");
+    let path = dir.join("pam.tif");
+    std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        "<PAMDataset><SRS>EPSG:3857</SRS><GeoTransform>100,2,0,200,0,-2</GeoTransform></PAMDataset>",
+    )
+    .unwrap();
+    let address = path.to_str().unwrap();
+    let info = cog::area::info_blocking(address).unwrap();
+    let held = cog::raster::local_overview_blocking(address, info.clone()).unwrap();
+    let whole = read_path(&path).unwrap();
+    let expected = GeoTransform { origin_x: 100., origin_y: 200., pixel_width: 2., pixel_height: -2. };
+    assert_eq!((info.layout.transform, whole.transform), (expected, expected));
+    assert_eq!((info.layout.crs, whole.crs, held.crs), (Crs::WebMercator, Crs::WebMercator, Crs::WebMercator));
+    assert_eq!((held.transform.origin_x, held.transform.origin_y), (100., 200.));
+    let original = held.read_original_image_grid(&std::fs::File::open(&path).unwrap(), &path).unwrap();
+    assert_eq!((original.crs(), original.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+    let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+    let partial = read_path_part(&path, part, 1024, Some(&held)).unwrap().unwrap();
+    assert_eq!((partial.grid.0, partial.raster.crs), (expected, Crs::WebMercator));
+    let reopened = read_displayed_tiff(&path, &held).unwrap();
+    assert_eq!((reopened.transform, reopened.crs), (expected, Crs::WebMercator));
+    let original_pixel = crate::geom::Coord::new(105., 193.);
+    let location = Crs::WebMercator.transformer().unwrap().to_lonlat(original_pixel).unwrap();
+    cog::forget_local_file(address);
+    let identified = cog::point_from_displayed_blocking(address.to_owned(), location, &held).unwrap().unwrap();
+    assert_eq!((identified.col, identified.row, identified.values[0]), (2, 3, whole.value(0, 2, 3)));
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_raster("pam", rustgis_map::RasterLayer::tiled_file(held, address.to_owned()));
+    let frame: crate::box_edit::Frame = serde_json::from_value(session.run("raster.imageGrid", &json!({"layer":id})).unwrap()).unwrap();
+    assert_eq!((frame.epsg, frame.width, frame.height, frame.affine), (3857, 32, 32, [100., 2., 0., 200., 0., -2.]));
+    session.run("raster.function", &json!({"layer":id,"function":"bandMath","expression":"b1","name":"output"})).unwrap();
+    let output = raster(&session, "output").data.as_deref().unwrap();
+    assert_eq!((output.transform, output.crs), (expected, Crs::WebMercator));
+    cog::forget_local_file(address);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn streamed_raster_rejects_an_added_pam_sidecar_until_reopened() {
+    use crate::render::rustgis_tiles::cog;
+    use std::io::Write;
+
+    let dir = dir("streamed-pam");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&dir, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    crate::cmd::workflows::add_made(&mut session, made).unwrap();
+    let layer = raster(&session, "streamed");
+    let held = layer.data.as_deref().unwrap();
+    held.original_file_revision().unwrap().check_file(&path).unwrap();
+    let address = path.to_str().unwrap();
+    let header = cog::area::info_blocking(address).unwrap();
+    header.check_displayed(held).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>").unwrap();
+    let changed = cog::area::info_blocking(address).unwrap();
+    assert!(changed.check_displayed(held).unwrap_err().contains(".aux.xml"));
+    cog::forget_local_file(address);
+}
+
+/// The other commands that work cell by cell, or over a cell's neighbours, run a block at a time
+/// over a file too large to read whole too (#2865), each making the raster it makes of the file
+/// held whole, held or written to the results folder: Raster Functions by cell and over a cell's
+/// neighbours (the cells around each block read with it; a hillshade held and written as bytes;
+/// a remap's or threshold's overview of its classes), the Function Editor, and Process's
+/// resample, which is made a block at a time when it can be held. What a remap meets is said as
+/// of the whole raster. A chain that remaps after a step over neighbours reads the file as before,
+/// and asks for no files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn raster_functions_and_resamples_run_a_block_at_a_time() {
+    let d = dir("functions");
+    let path = thousandths(&d);
+    // Training polygons: two of one class, a triangle of another straddling the rows and columns
+    // of blocks, its edges across the grid's cells, and a third class's.
+    let training = r#"{"type":"FeatureCollection","features":[
+        {"type":"Feature","properties":{"class":"low"},"geometry":{"type":"Polygon","coordinates":[[[10.1,45.1],[10.3,45.1],[10.3,45.3],[10.1,45.3],[10.1,45.1]]]}},
+        {"type":"Feature","properties":{"class":"high"},"geometry":{"type":"Polygon","coordinates":[[[10.35,45.2],[10.9,45.6],[10.6,45.85],[10.35,45.2]]]}},
+        {"type":"Feature","properties":{"class":"low"},"geometry":{"type":"Polygon","coordinates":[[[10.5,45.2],[10.55,45.2],[10.55,45.25],[10.5,45.25],[10.5,45.2]]]}},
+        {"type":"Feature","properties":{"class":"mid"},"geometry":{"type":"Polygon","coordinates":[[[10.7,45.05],[10.95,45.05],[10.95,45.15],[10.7,45.15],[10.7,45.05]]]}}]}"#;
+    let open = |s: &mut Session| {
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        s.run("layer.addDataText", &json!({"fileName": "train.geojson", "text": training})).unwrap();
+    };
+    let cases = [
+        ("raster.function", json!({"layer": "checks", "function": "slope", "band": 1, "name": "out"})),
+        ("raster.function", json!({"layer": "checks", "function": "hillshade", "band": 2, "name": "out"})),
+        (
+            "raster.function",
+            json!({"layer": "checks", "function": "remap", "band": 1, "ranges": [[0, 100, 1], [100, 300, 2], [7, 7, 3]], "name": "out"}),
+        ),
+        (
+            "raster.function",
+            json!({"layer": "checks", "function": "remap", "band": 1, "ranges": [[0, 100, 1], [7, 7, 3]], "keep": true, "name": "out"}),
+        ),
+        ("raster.function", json!({"layer": "checks", "function": "threshold", "band": 3, "value": 128, "name": "out"})),
+        ("raster.function", json!({"layer": "checks", "function": "bandMath", "expression": "b1 * 2 - b3", "name": "out"})),
+        (
+            "raster.functionChain",
+            json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "b1 + b2"}, {"function": "aspect"}, {"function": "slope"}], "name": "out"}),
+        ),
+        ("raster.process", json!({"layer": "checks", "operation": "resample", "factor": 3, "name": "out"})),
+        (
+            "raster.classifySupervised",
+            json!({"layer": "checks", "training": "train", "classField": "class", "bands": [1, 2, 3], "name": "out"}),
+        ),
+    ];
+    let reads = || crate::cmd::gp::TILED_READS.with(std::cell::Cell::get);
+    for (command, p) in &cases {
+        // Of the file held whole.
+        let mut whole = Session::new(Project::default());
+        open(&mut whole);
+        let mark = whole.notice_mark();
+        let answer = whole.run(command, p).unwrap();
+        let want = raster(&whole, "out").data.clone().unwrap();
+        let said_whole: Vec<String> = said(&whole, mark).into_iter().filter(|n| n.contains("matches no")).collect();
+        assert_eq!(said_whole.is_empty(), p["function"] != "remap", "{command}: a range of the remap is empty, and said");
+        // Held, then (one band past the limit, or for a resample its three bands) written, a block
+        // at a time.
+        let resample = *command == "raster.process";
+        for (past, written) in [(1_000_000, false), (if resample { 300_000 } else { 900_000 }, true)] {
+            let why = format!("{command} {p}, written {written}");
+            let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(past));
+            let mut s = Session::new(Project::default());
+            s.path = Some(d.join("Survey.rgis"));
+            open(&mut s);
+            assert!(raster(&s, "checks").tiled);
+            let (before, mark) = (reads(), s.notice_mark());
+            // The Assistant asks before a run that writes a file, and only then.
+            let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+            match s.review(&scope, &crate::policy::Call::command(command, p.clone())) {
+                crate::policy::Outcome::NeedsApproval(_) => assert!(written, "{why}: the Assistant asks only before a file is written"),
+                crate::policy::Outcome::Allowed => assert!(!written, "{why}: the Assistant asks before a file is written"),
+                crate::policy::Outcome::Refused(e) => panic!("{why}: refused: {e}"),
+            }
+            let got = s.run(command, p).unwrap();
+            assert_eq!(reads(), before, "{why}: the file isn't read whole");
+            let rl = raster(&s, "out");
+            assert_eq!(rl.tiled, written, "{why}");
+            let got_raster = if written {
+                rustgis_data::raster::read_path(std::path::Path::new(rl.path.as_deref().unwrap())).unwrap()
+            } else {
+                rl.data.as_deref().unwrap().clone()
+            };
+            // A resample's file holds its means as floats.
+            let kind = if resample && written { "Float32" } else { want.data_type.as_str() };
+            assert_eq!(
+                (
+                    got_raster.width,
+                    got_raster.height,
+                    got_raster.transform,
+                    got_raster.nodata,
+                    got_raster.data_type.as_str(),
+                    &got_raster.color
+                ),
+                (want.width, want.height, want.transform, want.nodata, kind, &want.color),
+                "{why}"
+            );
+            assert_eq!(got_raster.bands.len(), want.bands.len(), "{why}: its bands");
+            // A written resample of bytes is drawn on their 0 to 255, as the held one is, and of an
+            // image without alpha says nothing of a no-data value.
+            if resample && written {
+                assert!(!said(&s, mark).iter().any(|n| n.contains("isn't written to its file")), "{why}");
+                assert_eq!(raster(&s, "out").style.stretch, rustgis_map::Stretch::Custom { min: 0.0, max: 255.0, bands: None }, "{why}");
+            }
+            for (g, w) in got_raster.bands.iter().zip(&want.bands) {
+                assert!(g.data == w.data, "{why}: band {} is the whole raster's", w.name);
+                assert_eq!(g.name, w.name, "{why}");
+            }
+            // What a remap met is said as of the whole raster.
+            let said_blocks: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("matches no")).collect();
+            assert_eq!(said_blocks, said_whole, "{why}");
+            // The same classes and legend, drawn by the classes some pixel takes.
+            if *command == "raster.classifySupervised" {
+                assert_eq!(got["classes"], answer["classes"], "{why}");
+                let drawn = |s: &Session| format!("{:?}", raster(s, "out").style.renderer);
+                assert_eq!(drawn(&s), drawn(&whole), "{why}");
+                assert!(answer["classes"].as_array().is_some_and(|c| c.len() == 3), "{why}: three classes");
+            }
+            // A remap's, threshold's or classes' overview held is of its classes, never an average
+            // of two; one of a remap keeping the values it doesn't match averages them, as measures.
+            if written && (matches!(p["function"].as_str(), Some("remap" | "threshold")) || *command == "raster.classifySupervised") {
+                let classes: std::collections::BTreeSet<u32> = want.bands[0].data.iter().map(|v| v.to_bits()).collect();
+                let held = rl.data.as_deref().unwrap();
+                assert!(held.overview.is_some(), "{why}: an overview held");
+                let only = held.bands[0].data.iter().all(|v| classes.contains(&v.to_bits()));
+                assert_eq!(only, p["keep"] != true, "{why}: the overview holds only its values");
+            }
+            if p["function"] == "hillshade" {
+                assert_eq!(rl.style.renderer, raster(&whole, "out").style.renderer, "{why}: drawn as a hillshade");
+            }
+            // Cancelled at its checks (a spread of them), it leaves nothing behind.
+            let files = || std::fs::read_dir(d.join("Survey.rgis.data")).map(|r| r.count()).unwrap_or(0);
+            let (before, count) = (files(), rustgis_analysis::control::Control::cancelled_at_look(u64::MAX));
+            let run = crate::cmd::workflows::raster_start(&mut s, command, p).unwrap();
+            let id = run.id;
+            drop(run.run(&count));
+            crate::cmd::workflows::raster_abandon(&mut s, id);
+            assert!(count.looked() > 6, "{why}: it looks at Cancel between its blocks");
+            for n in (1..=count.looked()).step_by((count.looked() as usize / 8).max(1)) {
+                let control = rustgis_analysis::control::Control::cancelled_at_look(n);
+                let run = crate::cmd::workflows::raster_start(&mut s, command, p).unwrap();
+                let id = run.id;
+                match run.run(&control) {
+                    Err(e) => assert!(e.contains("was cancelled"), "{why}, check {n}: {e}"),
+                    Ok(_) => assert!(control.looked() < n, "{why}, check {n}: not cancelled"),
+                }
+                crate::cmd::workflows::raster_abandon(&mut s, id);
+                assert_eq!(files(), before, "{why}, check {n}: left a file");
+            }
+        }
+    }
+    // A resample this computer can't give the memory for now reads the file as before.
+    {
+        let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(1_000_000));
+        crate::cmd::in_blocks::AFFORDS.with(|c| c.set(Some(1 << 20)));
+        let mut s = Session::new(Project::default());
+        open(&mut s);
+        let before = reads();
+        let done = s.run("raster.process", &json!({"layer": "checks", "operation": "resample", "factor": 3, "name": "out"}));
+        crate::cmd::in_blocks::AFFORDS.with(|c| c.set(None));
+        done.unwrap();
+        assert_eq!(reads(), before + 1, "read as before");
+        assert!(!raster(&s, "out").tiled, "held, from the file read as before");
+    }
+    // A chain that remaps after a step over neighbours reads the file as before, writing nothing,
+    // and the Assistant isn't asked for files for it.
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(900_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Fallback.rgis"));
+    open(&mut s);
+    let p = json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "threshold", "value": 5}], "name": "out"});
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    assert!(matches!(s.review(&scope, &crate::policy::Call::command("raster.functionChain", p.clone())), crate::policy::Outcome::Allowed));
+    let before = reads();
+    s.run("raster.functionChain", &p).unwrap();
+    assert_eq!(reads(), before + 1, "read as before");
+    assert!(!d.join("Fallback.rgis.data").exists());
+}
+
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("resample-refused");
+    let path = thousandths(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
+    let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
+    assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
+        let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
+    }
+    assert!(!d.join("Survey.rgis.data").exists(), "no file written");
+}
+
+/// A resample's pixel covering no pixel with a value takes the result's no-data value, the
+/// file's, and one covering some averages those alone, whether the file is held whole or read a
+/// block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resampled_pixel_with_no_value_takes_the_no_data_value() {
+    let d = dir("resample-nodata");
+    const N: u32 = 600;
+    let mut band: Vec<f32> = (0..N * N).map(|i| (i % 50) as f32).collect();
+    for (x, y, v) in
+        [(0, 0, -9999.0), (1, 0, -9999.0), (0, 1, -9999.0), (1, 1, -9999.0), (2, 0, 5.0), (3, 0, -9999.0), (2, 1, -9999.0), (3, 1, 7.0)]
+    {
+        band[(y * N + x) as usize] = v;
+    }
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let r = Raster::new("gaps", N, N, vec![band], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("gaps.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let p = json!({"layer": "gaps", "operation": "resample", "factor": 2, "name": "out"});
+    for in_blocks in [false, true] {
+        let (_held, _blocks) = (HeldWhole::at(if in_blocks { 1000 } else { 1_000_000 }), BlocksPast::at(100_000));
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(raster(&s, "gaps").tiled, in_blocks);
+        let mark = s.notice_mark();
+        s.run("raster.process", &p).unwrap();
+        let out = raster(&s, "out").data.clone().unwrap();
+        assert_eq!((out.width, out.nodata), (N / 2, Some(-9999.0)), "in blocks {in_blocks}");
+        assert_eq!(out.bands[0].data[..2], [-9999.0, 6.0], "in blocks {in_blocks}");
+        assert!(!said(&s, mark).iter().any(|n| n.contains("colour table")), "in blocks {in_blocks}: no palette, nothing said");
+    }
+}
+
+/// A palette raster's resample says its colour table isn't kept (its indexes are averaged as grey
+/// values), whether the file is held whole or read a block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resampled_palette_says_its_colours_go() {
+    let d = dir("resample-palette");
+    const N: u32 = 600;
+    let band: Vec<f32> = (0..N * N).map(|i| (i % 4) as f32).collect();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let colours = (0..256u32).map(|i| [i as u8, 0, 255 - i as u8, 255]).collect();
+    let r = Raster::new("classes", N, N, vec![band], gt, Crs::LonLat, None, ColorHint::Palette(colours), "UInt8").unwrap();
+    let path = d.join("classes.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let p = json!({"layer": "classes", "operation": "resample", "factor": 2, "name": "out"});
+    for in_blocks in [false, true] {
+        let (_held, _blocks) = (HeldWhole::at(if in_blocks { 1000 } else { 1_000_000 }), BlocksPast::at(100_000));
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(raster(&s, "classes").tiled, in_blocks);
+        let mark = s.notice_mark();
+        s.run("raster.process", &p).unwrap();
+        let notes: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("colour table isn't kept")).collect();
+        assert_eq!(notes.len(), 1, "in blocks {in_blocks}: {notes:?}");
+        // A loss, with its code, so `--strict`, Python and MCP see it.
+        let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedColorTable)).count();
+        assert_eq!(coded, 1, "in blocks {in_blocks}");
+    }
+}

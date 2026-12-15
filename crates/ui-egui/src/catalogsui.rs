@@ -44,6 +44,8 @@ pub struct State {
     pub product: Option<(String, String)>,
     pub path: String,
     pub listing: s3::Listing,
+    /// Browsing one product only (Natural Earth): no products to go back to.
+    pub locked: bool,
     waiting: Option<(Asked, Answer)>,
     /// Overture's files being opened (their headers read), every one before any is added.
     opening: Option<(Vec<String>, Vec<Slot<Result<(), String>>>)>,
@@ -63,6 +65,7 @@ impl Default for State {
             product: None,
             path: String::new(),
             listing: s3::Listing::default(),
+            locked: false,
             waiting: None,
             opening: None,
             error: None,
@@ -72,6 +75,8 @@ impl Default for State {
 }
 
 fn fetch(url: &str) -> Answer {
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    crate::layout_reach::downloaded();
     let slot: Answer = Slot::default();
     let land = slot.clone();
     cache::download(url, Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)));
@@ -237,23 +242,33 @@ pub fn overture(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let busy = app.ui.catalogs.waiting.is_some() || app.ui.catalogs.opening.is_some();
     egui::Grid::new("overture").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let st = &mut app.ui.catalogs;
-        ui.label(tl!("Theme"));
-        egui::ComboBox::from_id_salt("ov_theme").selected_text(st.theme.clone()).width(260.0).show_ui(ui, |ui| {
-            for (theme, types) in overture::THEMES {
-                if ui.selectable_label(st.theme == *theme, *theme).clicked() {
-                    st.theme = (*theme).to_string();
-                    st.ty = types.first().copied().unwrap_or_default().to_string();
+        let input_label = ui.label(tl!("Theme"));
+        egui::ComboBox::from_id_salt("ov_theme")
+            .selected_text(st.theme.clone())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for (theme, types) in overture::THEMES {
+                    if ui.selectable_label(st.theme == *theme, *theme).clicked() {
+                        st.theme = (*theme).to_string();
+                        st.ty = types.first().copied().unwrap_or_default().to_string();
+                    }
                 }
-            }
-        });
+            })
+            .response
+            .labelled_by(input_label.id);
         ui.end_row();
-        ui.label(tl!("Type"));
+        let input_label = ui.label(tl!("Type"));
         let types = overture::THEMES.iter().find(|(t, _)| *t == st.theme).map(|(_, y)| *y).unwrap_or(&[]);
-        egui::ComboBox::from_id_salt("ov_type").selected_text(st.ty.clone()).width(260.0).show_ui(ui, |ui| {
-            for ty in types {
-                ui.selectable_value(&mut st.ty, (*ty).to_string(), *ty);
-            }
-        });
+        egui::ComboBox::from_id_salt("ov_type")
+            .selected_text(st.ty.clone())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for ty in types {
+                    ui.selectable_value(&mut st.ty, (*ty).to_string(), *ty);
+                }
+            })
+            .response
+            .labelled_by(input_label.id);
         ui.end_row();
         ui.label(tl!("Add"));
         ui.vertical(|ui| {
@@ -305,6 +320,31 @@ fn list(app: &mut RustGisApp, more: bool) {
     }
 }
 
+/// Natural Earth's product on Source Cooperative (opengeos/natural-earth): its vector and raster
+/// themes as PMTiles, GeoParquet, GeoJSON, GeoPackage and shapefiles.
+pub const NATURAL_EARTH: (&str, &str) = ("opengeos", "natural-earth");
+
+/// Opens the Source Cooperative browser locked to Natural Earth, in its PMTiles folder (each
+/// theme a tile layer read in place).
+pub fn natural_earth(app: &mut RustGisApp) {
+    let c = &mut app.ui.catalogs;
+    c.locked = true;
+    c.product = Some((NATURAL_EARTH.0.into(), NATURAL_EARTH.1.into()));
+    c.path = "pmtiles/".into();
+    c.error = None;
+    c.info = None;
+    list(app, false);
+}
+
+/// Lets the Source Cooperative browser list products again, after Natural Earth.
+pub fn unlock(app: &mut RustGisApp) {
+    let c = &mut app.ui.catalogs;
+    c.locked = false;
+    c.product = None;
+    c.path.clear();
+    c.listing = s3::Listing::default();
+}
+
 /// A size, readable.
 fn size_text(n: u64) -> String {
     match n {
@@ -318,17 +358,36 @@ fn size_text(n: u64) -> String {
 /// Source Cooperative: the featured products (or an account's), a product's folders and files; a
 /// file is added by its address.
 pub fn sourcecoop(app: &mut RustGisApp, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new(tl!("Open data products on Source Cooperative. GeoParquet, FlatGeobuf, cloud-optimised GeoTIFFs and PMTiles are read in place; other files are downloaded.")).weak());
+    let locked = app.ui.catalogs.locked;
+    if locked {
+        crate::i18n::paragraph(
+            ui,
+            "Natural Earth's public domain map data (countries, states, coastlines, rivers, lakes, roads and more) on Source Cooperative. PMTiles are added as tile layers, other files as layers.",
+            crate::theme::regular(12.5),
+            ui.visuals().weak_text_color(),
+        );
+    } else {
+        crate::i18n::paragraph(
+            ui,
+            "Open data products on Source Cooperative. GeoParquet, FlatGeobuf, cloud-optimised GeoTIFFs and PMTiles are read in place; other files are downloaded.",
+            crate::theme::regular(12.5),
+            ui.visuals().weak_text_color(),
+        );
+    }
     let busy = app.ui.catalogs.waiting.is_some();
     let mut ask = None;
-    ui.horizontal(|ui| {
-        ui.label(tl!("Account"));
-        ui.add(egui::TextEdit::singleline(&mut app.ui.catalogs.account).hint_text(tl!("featured products")).desired_width(220.0));
-        if ui.add_enabled(!busy, egui::Button::new(tl!("List Products"))).clicked() {
-            let a = app.ui.catalogs.account.trim().to_string();
-            ask = Some(if a.is_empty() { Ok(sourcecoop::featured_url()) } else { sourcecoop::account_url(&a) });
-        }
-    });
+    if !locked {
+        ui.horizontal_wrapped(|ui| {
+            let input_label = ui.label(tl!("Account"));
+            let width = crate::widgets::fit(ui, 220.0);
+            ui.add(egui::TextEdit::singleline(&mut app.ui.catalogs.account).hint_text(tl!("featured products")).desired_width(width))
+                .labelled_by(input_label.id);
+            if ui.add_enabled(!busy, egui::Button::new(tl!("List Products"))).clicked() {
+                let a = app.ui.catalogs.account.trim().to_string();
+                ask = Some(if a.is_empty() { Ok(sourcecoop::featured_url()) } else { sourcecoop::account_url(&a) });
+            }
+        });
+    }
     if let Some(url) = ask {
         app.ui.catalogs.error = None;
         app.ui.catalogs.info = None;
@@ -347,19 +406,17 @@ pub fn sourcecoop(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let mut more = false;
     match app.ui.catalogs.product.clone() {
         None => {
-            egui::ScrollArea::vertical().max_height(300.0).id_salt("sc_products").show(ui, |ui| {
-                for p in &app.ui.catalogs.products {
-                    let r = ui.add(egui::Button::new(&p.title).wrap().min_size(vec2(ui.available_width(), 0.0)));
-                    let r = r.on_hover_text(format!("{}/{}\n{}", p.account, p.id, p.description));
-                    if r.clicked() {
-                        open_product = Some((p.account.clone(), p.id.clone()));
-                    }
+            for p in &app.ui.catalogs.products {
+                let r = ui.add(egui::Button::new(&p.title).wrap().min_size(vec2(ui.available_width(), 0.0)));
+                let r = r.on_hover_text(format!("{}/{}\n{}", p.account, p.id, p.description));
+                if r.clicked() {
+                    open_product = Some((p.account.clone(), p.id.clone()));
                 }
-            });
+            }
         }
         Some((account, product)) => {
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new(tl!("Products"))).clicked() {
+                if !locked && ui.add_enabled(!busy, egui::Button::new(tl!("Products"))).clicked() {
                     app.ui.catalogs.product = None;
                 }
                 if ui.add_enabled(!busy && !app.ui.catalogs.path.is_empty(), egui::Button::new(tl!("Up"))).clicked() {
@@ -368,33 +425,31 @@ pub fn sourcecoop(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(format!("{account}/{product}/{}", app.ui.catalogs.path)).monospace());
             });
             let base = format!("{product}/");
-            egui::ScrollArea::vertical().max_height(300.0).id_salt("sc_files").show(ui, |ui| {
-                for p in &app.ui.catalogs.listing.prefixes {
-                    let label = p.strip_prefix(&base).unwrap_or(p).strip_prefix(app.ui.catalogs.path.as_str()).unwrap_or(p);
-                    // A folder: the folder icon (drawn) and its name.
-                    let clicked = ui
-                        .horizontal(|ui| {
-                            let t = crate::theme::Tokens::get(ui.ctx());
-                            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                            crate::icons::paint(ui.painter(), r, "open", t.icon, t.accent);
-                            ui.selectable_label(false, label).clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        into = Some(p.strip_prefix(&base).unwrap_or(p).to_string());
+            for p in &app.ui.catalogs.listing.prefixes {
+                let label = p.strip_prefix(&base).unwrap_or(p).strip_prefix(app.ui.catalogs.path.as_str()).unwrap_or(p);
+                // A folder: the folder icon (drawn) and its name.
+                let clicked = ui
+                    .horizontal(|ui| {
+                        let t = crate::theme::Tokens::get(ui.ctx());
+                        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                        crate::icons::paint(ui.painter(), r, "open", t.icon, t.accent);
+                        ui.selectable_label(false, label).clicked()
+                    })
+                    .inner;
+                if clicked {
+                    into = Some(p.strip_prefix(&base).unwrap_or(p).to_string());
+                }
+            }
+            for o in &app.ui.catalogs.listing.objects {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(tl!("Add")).small()).clicked() {
+                        add = Some((account.clone(), o.key.clone()));
                     }
-                }
-                for o in &app.ui.catalogs.listing.objects {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!busy, egui::Button::new(tl!("Add")).small()).clicked() {
-                            add = Some((account.clone(), o.key.clone()));
-                        }
-                        let name = o.key.rsplit('/').next().unwrap_or(&o.key);
-                        ui.label(name);
-                        ui.label(egui::RichText::new(size_text(o.size)).small().weak());
-                    });
-                }
-            });
+                    let name = o.key.rsplit('/').next().unwrap_or(&o.key);
+                    ui.label(name);
+                    ui.label(egui::RichText::new(size_text(o.size)).small().weak());
+                });
+            }
             // Past the first page (1000 entries): what is shown, and the next page on request.
             if app.ui.catalogs.listing.next.is_some() {
                 ui.horizontal(|ui| {

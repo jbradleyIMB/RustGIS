@@ -6,7 +6,9 @@
 //!
 //! Points are handled as unit vectors in the *view frame*: `x` east and `y` north at the centre
 //! of view, `z` towards the viewer. A point is visible when `z` exceeds the horizon value
-//! `1 / GLOBE_DISTANCE`.
+//! `1 / GLOBE_DISTANCE`. Turned to a bearing, `x` and `y` turn with the view; tilted, the camera
+//! swings back about the centre of view (keeping its distance from it) and `z` follows it, so the
+//! visible side is still where `z` exceeds the horizon value (one over the camera's distance).
 
 use rustgis_geom::{Coord, Extent, MERCATOR_R};
 use serde::{Deserialize, Serialize};
@@ -17,14 +19,15 @@ use crate::Camera;
 pub const GLOBE_DISTANCE: f64 = 6.0;
 
 /// How a map is drawn.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Projection {
     /// The flat Web Mercator map.
     #[default]
     WebMercator,
     /// A 3D globe.
     Globe,
-    /// Another flat projection: a preset id (see [`crate::projection::PRESETS`]) or `EPSG:<code>`.
+    /// Another flat projection: a preset id (see [`crate::projection::PRESETS`]) with any
+    /// parameters (`robinson +lon_0=150`), `EPSG:<code>`, `ESRI:<code>` or `local:lon,lat`.
     Custom(String),
 }
 
@@ -50,15 +53,21 @@ impl Projection {
         matches!(self, Projection::Globe)
     }
 
-    /// A projection by code: `mercator`, `globe`, a preset id or name, or an EPSG code (which
-    /// must name a projected coordinate system the map can draw).
+    /// A projection by code: `mercator`, `globe`, a preset id or name, or an EPSG or ESRI code
+    /// (which must name a projected coordinate system the map can draw).
     pub fn from_code(s: &str) -> Result<Projection, String> {
         match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
-            "mercator" | "webmercator" | "2d" | "map" | "epsg:3857" | "3857" | "epsg:900913" => return Ok(Projection::WebMercator),
+            // EPSG:900913, Web Mercator's unofficial code, is in no table.
+            "mercator" | "webmercator" | "2d" | "map" | "epsg:900913" => return Ok(Projection::WebMercator),
             "globe" | "3d" | "scene" | "globalscene" => return Ok(Projection::Globe),
             _ => {}
         }
         let s = s.trim();
+        // Web Mercator's codes are the default map, however they were typed (`EPSG 3857`, `esri:0102100`).
+        let named = crate::projection::lookup(s).map(|(_, label)| label);
+        if named.as_deref().is_ok_and(|l| ["EPSG:3857", "ESRI:102100", "ESRI:102113"].contains(&l)) {
+            return Ok(Projection::WebMercator);
+        }
         // Build it, not just look it up: a known code whose method has no implementation would
         // otherwise be accepted and drawn in Web Mercator under its own name (opengeos/RustGIS#208).
         crate::projection::Projector::new(s)?;
@@ -66,12 +75,12 @@ impl Projection {
         if s.starts_with("local:") {
             return Ok(Projection::Custom(s.to_string()));
         }
-        // Canonical form: the preset id, or EPSG:<n>.
-        let canonical = crate::projection::PRESETS
-            .iter()
-            .find(|(id, label, _)| id.eq_ignore_ascii_case(s) || label.eq_ignore_ascii_case(s))
-            .map(|(id, _, _)| id.to_string())
-            .unwrap_or_else(|| format!("EPSG:{}", s.trim_start_matches(|c: char| !c.is_ascii_digit())));
+        // Canonical form: the preset id, or the code as `lookup` names it (`EPSG:<n>`, `ESRI:<n>`,
+        // whatever the spacing and leading zeros typed).
+        let canonical = match crate::projection::parse_preset(s)? {
+            Some((id, params)) => crate::projection::preset_code(id, &params),
+            None => named?,
+        };
         Ok(Projection::Custom(canonical))
     }
 }
@@ -92,15 +101,50 @@ pub fn normalize(v: V3) -> V3 {
 /// The globe as seen through a camera in a `w × h` view (logical pixels).
 #[derive(Clone, Copy, Debug)]
 pub struct Globe {
-    /// Earth-frame axes of the view frame.
-    east: V3,
-    north: V3,
-    toward: V3,
-    /// Pixels per Earth radius at the centre of view.
+    /// Earth-frame axes of the view frame: `x` and `y` across the line of sight to the camera,
+    /// `z` toward the camera (east, north and up at the centre of view when it faces north and
+    /// looks straight down).
+    x: V3,
+    y: V3,
+    z: V3,
+    /// The centre of view (Earth frame).
+    target: V3,
+    /// The camera's distance from the Earth's centre (Earth radii), on the view frame's `z`.
+    dist: f64,
+    /// The camera's right, up and forward directions (view frame).
+    right: V3,
+    up: V3,
+    forward: V3,
+    /// Pixels per unit of image plane at unit distance (the focal length), and pixels per Earth
+    /// radius at the centre of view.
+    focal: f64,
     radius: f64,
     cx: f64,
     cy: f64,
-    p: f64,
+    /// The visible disc (the Earth's outline): its centre row, and its radii across and up and
+    /// down (an ellipse when tilted), worked out once.
+    disc: (f64, f64, f64),
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn scale(a: V3, k: f64) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Where the camera of a globe tilted `pitch` radians is, in the plane of the view's centre
+/// (`(0, 1)`, the Earth's centre at the origin) and its up direction (`x`): behind the centre of
+/// view (down the screen) and above it, as far from it as when looking straight down. So far
+/// out (five Earth radii), the whole side in sight stays in front of it at any pitch.
+fn globe_eye(pitch: f64) -> (f64, f64) {
+    let d = GLOBE_DISTANCE - 1.0;
+    (-d * pitch.sin(), 1.0 + d * pitch.cos())
 }
 
 impl Globe {
@@ -111,30 +155,102 @@ impl Globe {
         let (sp, cp) = lat.sin_cos();
         // Ground metres per pixel at the centre match the flat map's (res × cos lat).
         let ground = (camera.res * cp.max(1e-6)).max(1e-9);
-        Globe {
-            east: [-sl, cl, 0.0],
-            north: [-sp * cl, -sp * sl, cp],
-            toward: [cp * cl, cp * sl, sp],
-            radius: MERCATOR_R / ground,
+        let radius = MERCATOR_R / ground;
+        let (east, north, toward) = ([-sl, cl, 0.0], [-sp * cl, -sp * sl, cp], [cp * cl, cp * sl, sp]);
+        // Turned to the bearing: the top of the view faces it.
+        let b = crate::camera::normalize_bearing(camera.bearing).to_radians();
+        let (sb, cb) = b.sin_cos();
+        let right = add(scale(east, cb), scale(north, -sb));
+        let upward = add(scale(north, cb), scale(east, sb));
+        let pitch = crate::camera::normalize_pitch(camera.pitch);
+        let (y, z, dist, r, up, forward) = if pitch == 0.0 {
+            // Straight down, exactly: the camera on the line through the centre of view.
+            (upward, toward, GLOBE_DISTANCE, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
+        } else {
+            // Tilted: the camera swings back (down the view) about the centre of view.
+            let (eu, ez) = globe_eye(pitch.to_radians());
+            let eye = add(scale(upward, eu), scale(toward, ez));
+            let dist = dot(eye, eye).sqrt();
+            let z = scale(eye, 1.0 / dist);
+            let y = cross(z, right);
+            // The camera looks at the centre of view, with the view's right across.
+            let ahead = normalize(add(toward, scale(eye, -1.0)));
+            let in_view = |v: V3| [dot(v, right), dot(v, y), dot(v, z)];
+            let (r, forward) = (in_view(right), in_view(ahead));
+            (y, z, dist, r, cross(r, forward), forward)
+        };
+        let mut g = Globe {
+            x: right,
+            y,
+            z,
+            target: toward,
+            dist,
+            right: r,
+            up,
+            forward,
+            focal: radius * (GLOBE_DISTANCE - 1.0),
+            radius,
             cx: w / 2.0,
             cy: h / 2.0,
-            p: GLOBE_DISTANCE,
-        }
+            disc: (h / 2.0, 0.0, 0.0),
+        };
+        let (row, half) = g.disc_rows();
+        g.disc = (row, g.disc_across(), half);
+        g
     }
 
     /// The horizon: points with a view-frame `z` above this are visible.
     pub fn horizon(&self) -> f64 {
-        1.0 / self.p
+        1.0 / self.dist
     }
 
-    /// The centre of the globe on screen.
+    /// The centre of the visible disc (the outline of the Earth) on screen: the middle of the
+    /// view when the globe looks straight down, lower when it is tilted.
     pub fn center(&self) -> (f64, f64) {
-        (self.cx, self.cy)
+        (self.cx, self.disc.0)
     }
 
-    /// The radius of the visible disc (the horizon circle) on screen.
+    /// The visible disc's radius across the screen; up and down it is [`Globe::disc_height`]
+    /// (the same unless the globe is tilted, when the disc is an ellipse).
     pub fn disc_radius(&self) -> f64 {
-        self.radius * ((self.p - 1.0) / (self.p + 1.0)).sqrt()
+        self.disc.1
+    }
+
+    /// The visible disc's radius across the screen, worked out.
+    fn disc_across(&self) -> f64 {
+        if self.forward == [0.0, 0.0, -1.0] {
+            return self.radius * ((self.dist - 1.0) / (self.dist + 1.0)).sqrt();
+        }
+        // Across, the Earth's outline is widest at the disc's centre row: the outline's edge
+        // direction there, sampled.
+        let (s_a, c_a) = (1.0 / self.dist, (1.0 - 1.0 / (self.dist * self.dist)).max(0.0).sqrt());
+        let to_centre = [0.0, 0.0, -1.0];
+        let side = normalize(cross(to_centre, self.right));
+        (0..=180)
+            .map(|i| {
+                let t = std::f64::consts::PI * f64::from(i) / 180.0;
+                let d = add(scale(to_centre, c_a), add(scale(self.right, s_a * t.cos()), scale(side, s_a * t.sin())));
+                let ahead = dot(d, self.forward);
+                if ahead > 1e-9 { (self.focal * dot(d, self.right) / ahead).abs() } else { 0.0 }
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The visible disc's radius up and down the screen.
+    pub fn disc_height(&self) -> f64 {
+        self.disc.2
+    }
+
+    /// The screen row of the visible disc's centre, and its half height.
+    fn disc_rows(&self) -> (f64, f64) {
+        // The Earth's outline seen from the camera: a cone `edge` wide about the direction to
+        // the Earth's centre, which lies `toward` up from straight ahead.
+        let edge = (1.0 / self.dist).clamp(-1.0, 1.0).asin();
+        let to_centre = [0.0, 0.0, -1.0];
+        let toward = dot(to_centre, self.up).atan2(dot(to_centre, self.forward));
+        let limit = std::f64::consts::FRAC_PI_2 - 1e-3;
+        let (lo, hi) = ((toward - edge).clamp(-limit, limit).tan(), (toward + edge).clamp(-limit, limit).tan());
+        (self.cy - self.focal * (lo + hi) / 2.0, self.focal * (hi - lo) / 2.0)
     }
 
     /// Pixels per Earth radius at the centre of view.
@@ -146,13 +262,14 @@ impl Globe {
     pub fn to_view(&self, c: Coord) -> V3 {
         let (lon, lat) = (c.x.to_radians(), c.y.to_radians());
         let e = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
-        [dot(e, self.east), dot(e, self.north), dot(e, self.toward)]
+        [dot(e, self.x), dot(e, self.y), dot(e, self.z)]
     }
 
     /// Screen position of a view-frame vector (whether or not it is visible).
     pub fn project(&self, v: V3) -> (f64, f64) {
-        let k = (self.p - 1.0) / (self.p - v[2]).max(1e-9);
-        (self.cx + self.radius * k * v[0], self.cy - self.radius * k * v[1])
+        let rel = [v[0], v[1], v[2] - self.dist];
+        let ahead = dot(rel, self.forward).max(1e-9);
+        (self.cx + self.focal * dot(rel, self.right) / ahead, self.cy - self.focal * dot(rel, self.up) / ahead)
     }
 
     /// Screen position of a longitude/latitude point, or `None` behind the horizon.
@@ -163,23 +280,23 @@ impl Globe {
 
     /// The longitude/latitude under a screen position, or `None` off the globe.
     pub fn inverse(&self, sx: f64, sy: f64) -> Option<Coord> {
-        // The ray from the camera (0, 0, P) through the image-plane point (a, b, 1).
-        let (a, b) = ((sx - self.cx) / self.radius, (self.cy - sy) / self.radius);
-        let d = [a, b, 1.0 - self.p];
+        // The ray from the camera (0, 0, dist) through the screen point.
+        let (a, b) = ((sx - self.cx) / self.focal, (self.cy - sy) / self.focal);
+        let d = add(add(scale(self.right, a), scale(self.up, b)), self.forward);
+        let eye = [0.0, 0.0, self.dist];
         let qa = dot(d, d);
-        let qb = 2.0 * self.p * (1.0 - self.p);
-        let qc = self.p * self.p - 1.0;
+        let qb = 2.0 * dot(eye, d);
+        let qc = self.dist * self.dist - 1.0;
         let disc = qb * qb - 4.0 * qa * qc;
         if disc < 0.0 || !disc.is_finite() || qa <= 0.0 {
             return None;
         }
         let t = (-qb - disc.sqrt()) / (2.0 * qa);
-        let v = [t * a, t * b, self.p + t * (1.0 - self.p)];
-        let e = [
-            v[0] * self.east[0] + v[1] * self.north[0] + v[2] * self.toward[0],
-            v[0] * self.east[1] + v[1] * self.north[1] + v[2] * self.toward[1],
-            v[0] * self.east[2] + v[1] * self.north[2] + v[2] * self.toward[2],
-        ];
+        if t <= 0.0 {
+            return None;
+        }
+        let v = add(eye, scale(d, t));
+        let e = add(add(scale(self.x, v[0]), scale(self.y, v[1])), scale(self.z, v[2]));
         let c = Coord::new(e[1].atan2(e[0]).to_degrees(), e[2].clamp(-1.0, 1.0).asin().to_degrees());
         c.is_finite().then_some(c)
     }
@@ -229,6 +346,12 @@ impl Globe {
         let g = Globe::new(camera, w, h);
         let c = camera.center_lonlat();
         let cos0 = c.y.clamp(-89.0, 89.0).to_radians().cos();
+        // The screen's motion east and south, on a globe turned to a bearing.
+        let (sb, cb) = crate::camera::normalize_bearing(camera.bearing).to_radians().sin_cos();
+        // Tilted, the ground up and down the view is foreshortened at its centre (as the flat
+        // map's `Camera::pan_px` allows for).
+        let dy = dy / crate::camera::normalize_pitch(camera.pitch).to_radians().cos().max(0.05);
+        let (dx, dy) = (dx * cb - dy * sb, dx * sb + dy * cb);
         let lon = c.x - (dx / g.radius).to_degrees() / cos0.max(0.2);
         let lat = (c.y + (dy / g.radius).to_degrees()).clamp(-85.0, 85.0);
         let lon = (lon + 540.0).rem_euclid(360.0) - 180.0;
@@ -259,19 +382,34 @@ impl Globe {
     }
 
     /// Whether any of a longitude/latitude extent can be on the visible side: a cap test on its
-    /// centre, widened by its angular radius.
+    /// centre, widened by its angular radius. Edges are drawn along great circles, which bow
+    /// toward the pole between two places of one latitude, so the box is first grown to where
+    /// they reach.
     pub fn may_see(&self, e: &rustgis_geom::Extent) -> bool {
         if e.is_empty() || e.width() > 180.0 || e.height() > 90.0 {
             return !e.is_empty();
         }
-        let c = self.to_view(e.center());
+        // A great circle through two places at latitude φ, a width apart, peaks at
+        // atan(tan φ / cos(width / 2)). An edge between places of two latitudes spans at most the
+        // box's width in longitude, and it peaks no higher than the bow of its endpoint farther
+        // from the equator, so the box's own latitudes bound every edge.
+        let k = (e.width() / 2.0).to_radians().cos();
+        let bow = |lat: f64| {
+            let t = lat.to_radians().tan();
+            // A width of 180° sends every edge over the pole (at latitude 0, either one will do);
+            // 1e-9 keeps `t / k` away from a cos(width / 2) too near zero to divide by.
+            if k > 1e-9 { (t / k).atan().to_degrees() } else { 90.0_f64.copysign(t) }
+        };
+        let (min_y, max_y) = (e.min_y.min(bow(e.min_y)), e.max_y.max(bow(e.max_y)));
+        let mid_y = (min_y + max_y) / 2.0;
+        let c = self.to_view(Coord::new(e.center().x, mid_y));
         let reach = [
-            Coord::new(e.min_x, e.min_y),
-            Coord::new(e.min_x, e.max_y),
-            Coord::new(e.max_x, e.min_y),
-            Coord::new(e.max_x, e.max_y),
-            Coord::new(e.min_x, e.center().y),
-            Coord::new(e.max_x, e.center().y),
+            Coord::new(e.min_x, min_y),
+            Coord::new(e.min_x, max_y),
+            Coord::new(e.max_x, min_y),
+            Coord::new(e.max_x, max_y),
+            Coord::new(e.min_x, mid_y),
+            Coord::new(e.max_x, mid_y),
         ]
         .iter()
         .map(|p| dot(self.to_view(*p), c).clamp(-1.0, 1.0).acos())
@@ -340,7 +478,7 @@ fn wrap_lon(d: f64) -> f64 {
 impl Globe {
     /// The longitude of the centre of view.
     fn center_lon(&self) -> f64 {
-        self.toward[1].atan2(self.toward[0]).to_degrees()
+        self.target[1].atan2(self.target[0]).to_degrees()
     }
 
     /// Longitude/latitude points spread over what a `w × h` view shows: a grid over the view, the
@@ -356,10 +494,11 @@ impl Globe {
             }
         }
         let on_screen = |x: f64, y: f64| x >= 0.0 && y >= 0.0 && x <= w && y <= h;
-        let r = self.disc_radius() * 0.999;
+        let (cx, cy) = self.center();
+        let (rx, ry) = (self.disc_radius() * 0.999, self.disc_height() * 0.999);
         for k in 0..64 {
             let a = std::f64::consts::TAU * k as f64 / 64.0;
-            let (x, y) = (self.cx + r * a.cos(), self.cy + r * a.sin());
+            let (x, y) = (cx + rx * a.cos(), cy + ry * a.sin());
             if on_screen(x, y)
                 && let Some(c) = self.inverse(x, y)
             {
@@ -436,7 +575,7 @@ impl Globe {
     pub fn drape_mesh(&self, merc: &Extent) -> DrapeMesh {
         use rustgis_geom::merc_to_lonlat;
         let mut out = DrapeMesh::default();
-        if merc.is_empty() || !(merc.width() > 0.0 && merc.height() > 0.0) || !merc.width().is_finite() || !merc.height().is_finite() {
+        if !(!merc.is_empty() && merc.width() > 0.0 && merc.height() > 0.0 && merc.width().is_finite() && merc.height().is_finite()) {
             return out;
         }
         let ll =
@@ -464,10 +603,21 @@ impl Globe {
         out.pos.reserve(n);
         out.uv.reserve(n);
         let mut hidden = Vec::with_capacity(n);
-        for &(lat, v) in &lats {
-            for i in 0..=cols {
+        // The grid's longitudes and latitudes each turned into sines and cosines once, not at
+        // every vertex: the mesh is made again every frame the globe moves, and in the browser
+        // its trigonometry was a good part of each frame. As `to_view`, row by column.
+        let lons: Vec<(f64, f64, f32)> = (0..=cols)
+            .map(|i| {
                 let t = i as f64 / cols as f64;
-                let mut p = self.to_view(Coord::new(ll.min_x + ll.width() * t, lat));
+                let (s, c) = (ll.min_x + ll.width() * t).to_radians().sin_cos();
+                (c, s, t as f32)
+            })
+            .collect();
+        for &(lat, v) in &lats {
+            let (slat, clat) = lat.to_radians().sin_cos();
+            for &(clon, slon, t) in &lons {
+                let e = [clat * clon, clat * slon, slat];
+                let mut p = [dot(e, self.x), dot(e, self.y), dot(e, self.z)];
                 let behind = p[2] <= h;
                 if behind {
                     let xy = (p[0] * p[0] + p[1] * p[1]).sqrt().max(1e-12);
@@ -475,7 +625,7 @@ impl Globe {
                 }
                 let (x, y) = self.project(p);
                 out.pos.push([x as f32, y as f32]);
-                out.uv.push([t as f32, v]);
+                out.uv.push([t, v]);
                 hidden.push(behind);
             }
         }
@@ -518,7 +668,81 @@ mod tests {
     use super::*;
 
     fn at(lon: f64, lat: f64, res: f64) -> Globe {
-        Globe::new(&Camera { center: lonlat_to_merc(Coord::new(lon, lat)), res }, 800.0, 600.0)
+        Globe::new(&Camera { center: lonlat_to_merc(Coord::new(lon, lat)), res, bearing: 0.0, pitch: 0.0 }, 800.0, 600.0)
+    }
+
+    fn turned(lon: f64, lat: f64, bearing: f64, pitch: f64) -> Globe {
+        Globe::new(&Camera { center: lonlat_to_merc(Coord::new(lon, lat)), res: 20_000.0, bearing, pitch }, 800.0, 600.0)
+    }
+
+    #[test]
+    fn a_turned_and_tilted_globe_round_trips() {
+        for (bearing, pitch) in [(40.0, 0.0), (-120.0, 30.0), (0.0, 55.0), (75.0, 70.0)] {
+            let g = turned(10.0, 45.0, bearing, pitch);
+            // The centre of view stays in the middle.
+            let (x, y) = g.forward(Coord::new(10.0, 45.0)).unwrap();
+            assert!((x - 400.0).abs() < 1e-6 && (y - 300.0).abs() < 1e-6, "{bearing}/{pitch}: {x}, {y}");
+            for (lon, lat) in [(11.0, 45.5), (8.0, 43.0), (12.0, 44.0)] {
+                let (x, y) = g.forward(Coord::new(lon, lat)).unwrap();
+                let back = g.inverse(x, y).unwrap();
+                assert!((back.x - lon).abs() < 1e-6 && (back.y - lat).abs() < 1e-6, "{bearing}/{pitch}: {lon},{lat} -> {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_globe_puts_its_bearing_at_the_top() {
+        // East at the top: a point east of the centre is above it, one north of it to the left.
+        let g = turned(10.0, 0.0, 90.0, 0.0);
+        let (x, y) = g.forward(Coord::new(15.0, 0.0)).unwrap();
+        assert!(y < 290.0 && (x - 400.0).abs() < 1.0, "{x}, {y}");
+        let (x, y) = g.forward(Coord::new(10.0, 5.0)).unwrap();
+        assert!(x < 390.0 && (y - 300.0).abs() < 1.0, "{x}, {y}");
+        // Dragged right, it brings in what lay to the left: the north.
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 0.0)), res: 20_000.0, bearing: 90.0, pitch: 0.0 };
+        Globe::drag(&mut cam, 50.0, 0.0, 800.0, 600.0);
+        let c = cam.center_lonlat();
+        assert!(c.y > 1.0 && (c.x - 10.0).abs() < 1e-6, "{c:?}");
+    }
+
+    #[test]
+    fn a_tilted_globe_follows_the_pointer() {
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 45.0)), res: 20_000.0, bearing: 25.0, pitch: 60.0 };
+        let (w, h) = (800.0, 600.0);
+        // The point grabbed below the centre stays under the pointer as it moves up.
+        let grabbed = Globe::new(&cam, w, h).inverse(420.0, 380.0).unwrap();
+        Globe::drag_point(&mut cam, (420.0, 380.0), (430.0, 330.0), w, h);
+        let (x, y) = Globe::new(&cam, w, h).forward(grabbed).unwrap();
+        assert!((x - 430.0).abs() < 1.0 && (y - 330.0).abs() < 1.0, "{x}, {y}");
+        // A plain drag up the view moves the ground at the centre about as far as the pointer.
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 45.0)), res: 20_000.0, bearing: 0.0, pitch: 60.0 };
+        let at = Globe::new(&cam, w, h).inverse(400.0, 300.0).unwrap();
+        Globe::drag(&mut cam, 0.0, -20.0, w, h);
+        let (_, y) = Globe::new(&cam, w, h).forward(at).unwrap();
+        assert!((y - 280.0).abs() < 4.0, "{y}");
+    }
+
+    #[test]
+    fn a_tilted_globe_looks_across_the_ground() {
+        let flat = turned(10.0, 45.0, 0.0, 0.0);
+        let g = turned(10.0, 45.0, 0.0, 50.0);
+        // Ground ahead (north) is foreshortened, and the Earth's outline sits lower: seen
+        // obliquely, an ellipse a little longer up the view than across.
+        let (_, y_flat) = flat.forward(Coord::new(10.0, 50.0)).unwrap();
+        let (_, y) = g.forward(Coord::new(10.0, 50.0)).unwrap();
+        assert!(y < 300.0 && 300.0 - y < (300.0 - y_flat) * 0.8, "{y} vs {y_flat}");
+        let (_, cy) = g.center();
+        assert!(cy > 300.0 && g.disc_height() > g.disc_radius(), "{cy} {} {}", g.disc_height(), g.disc_radius());
+        assert!((flat.disc_height() - flat.disc_radius()).abs() < 1e-6);
+        // Points around the outline project onto it.
+        let (cx, cy) = g.center();
+        for k in 0..16 {
+            let a = std::f64::consts::TAU * f64::from(k) / 16.0;
+            let (x, y) = (cx + 0.98 * g.disc_radius() * a.cos(), cy + 0.98 * g.disc_height() * a.sin());
+            assert!(g.inverse(x, y).is_some(), "inside the outline at {a}");
+            let (x, y) = (cx + 1.03 * g.disc_radius() * a.cos(), cy + 1.03 * g.disc_height() * a.sin());
+            assert!(g.inverse(x, y).is_none(), "outside the outline at {a}");
+        }
     }
 
     #[test]
@@ -549,7 +773,7 @@ mod tests {
 
     #[test]
     fn zoom_keeps_the_point_under_the_pointer() {
-        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 40.0)), res: 20_000.0 };
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 40.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
         let before = Globe::new(&cam, 800.0, 600.0);
         let target = before.inverse(520.0, 240.0).unwrap();
         Globe::zoom_at(&mut cam, 1.6, 520.0, 240.0, 800.0, 600.0);
@@ -564,13 +788,13 @@ mod tests {
 
     #[test]
     fn dragging_keeps_the_globe_size_and_far_features_are_culled() {
-        let mut cam = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0 };
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
         let r0 = Globe::new(&cam, 800.0, 600.0).disc_radius();
         Globe::drag(&mut cam, 0.0, 200.0, 800.0, 600.0);
         assert!(cam.center_lonlat().y > 20.0);
         let r1 = Globe::new(&cam, 800.0, 600.0).disc_radius();
         assert!((r1 - r0).abs() < 1e-6 * r0, "{r0} vs {r1}");
-        let g = Globe::new(&Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0 }, 800.0, 600.0);
+        let g = Globe::new(&Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 }, 800.0, 600.0);
         let near = rustgis_geom::Extent::new(-5.0, -5.0, 5.0, 5.0);
         let far = rustgis_geom::Extent::new(170.0, -5.0, 179.0, 5.0);
         let limb = rustgis_geom::Extent::new(75.0, -5.0, 85.0, 5.0);
@@ -580,8 +804,64 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_features_edge_that_curves_into_view_is_not_culled() {
+        // The south edge from (-89, -15) to (89, -15) is a great circle through about 86° S.
+        let wide = Extent::new(-89.0, -15.0, 89.0, 75.0);
+        let seen_from = |lon: f64, lat: f64| at(lon, lat, 20_000.0).may_see(&wide);
+        assert!(seen_from(180.0, -30.0), "the edge's pole side is in view");
+        assert!(!seen_from(180.0, 0.0), "nothing of it is within the horizon");
+        // Kept as before: a view from which the box's own places are in view.
+        assert!(seen_from(160.0, -30.0), "its own places are in view");
+        // The edge's point nearest the pole is really on the visible side from there.
+        assert!(at(180.0, -30.0, 20_000.0).forward(Coord::new(0.0, -86.27)).is_some(), "the edge's peak is on the visible side");
+        // The same box mirrored to the north.
+        let north = Extent::new(-89.0, -75.0, 89.0, 15.0);
+        assert!(at(180.0, 30.0, 20_000.0).may_see(&north), "the north-side box is in view");
+        // Turned and tilted views, and a box 180° wide (its edges reach the pole), as before.
+        assert!(turned(180.0, -30.0, 40.0, 30.0).may_see(&wide), "a turned and tilted view sees it");
+        let half = Extent::new(-90.0, 0.0, 90.0, 40.0);
+        assert!(at(180.0, 60.0, 20_000.0).may_see(&half), "the pole is in view");
+        assert!(!at(0.0, -60.0, 20_000.0).may_see(&Extent::new(170.0, 0.0, 180.0, 1.0)), "a small box behind the globe is culled");
+    }
+
+    #[test]
+    fn no_edge_between_places_of_a_box_is_culled_while_in_view() {
+        let boxes = [
+            Extent::new(-89.0, -15.0, 89.0, 75.0),
+            Extent::new(-85.0, 10.0, 85.0, 60.0),
+            Extent::new(-120.0, -40.0, 30.0, 20.0),
+            Extent::new(10.0, -80.0, 170.0, -5.0),
+        ];
+        for e in boxes {
+            // Every edge between two corners or middles of sides, drawn as a great circle.
+            let places = [
+                Coord::new(e.min_x, e.min_y),
+                Coord::new(e.max_x, e.min_y),
+                Coord::new(e.min_x, e.max_y),
+                Coord::new(e.max_x, e.max_y),
+                Coord::new(e.min_x, e.center().y),
+                Coord::new(e.max_x, e.center().y),
+                Coord::new(e.center().x, e.min_y),
+                Coord::new(e.center().x, e.max_y),
+            ];
+            for lon in (-180..180).step_by(15) {
+                for lat in (-80..=80).step_by(10) {
+                    let g = at(f64::from(lon), f64::from(lat), 20_000.0);
+                    for a in places {
+                        for b in places {
+                            let from = g.to_view(a);
+                            let in_view = std::iter::once(from).chain(densify(from, g.to_view(b), 0.02)).any(|p| p[2] > g.horizon());
+                            assert!(!in_view || g.may_see(&e), "{e:?} from {lon}, {lat}: edge {a:?} to {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_grabbed_point_follows_the_pointer() {
-        let mut cam = Camera { center: lonlat_to_merc(Coord::new(20.0, 60.0)), res: 20_000.0 };
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(20.0, 60.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
         let target = Globe::new(&cam, 800.0, 600.0).inverse(600.0, 200.0).unwrap();
         Globe::drag_point(&mut cam, (600.0, 200.0), (520.0, 260.0), 800.0, 600.0);
         let (x, y) = Globe::new(&cam, 800.0, 600.0).forward(target).unwrap();
@@ -591,7 +871,7 @@ mod tests {
     #[test]
     fn drapes_cover_the_view_until_it_turns_past_them() {
         let (w, h) = (800.0, 600.0);
-        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 45.0)), res: 2_000.0 };
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(10.0, 45.0)), res: 2_000.0, bearing: 0.0, pitch: 0.0 };
         let g = Globe::new(&cam, w, h);
         let boxes = g.drape_extents(w, h, 0.25);
         assert_eq!(boxes.len(), 1);
@@ -647,6 +927,20 @@ mod tests {
         let ll = rustgis_geom::merc_to_lonlat(merc.center());
         let (x, y) = g.forward(ll).unwrap();
         assert!((m.pos[k][0] - x as f32).abs() < 0.01 && (m.pos[k][1] - y as f32).abs() < 0.01);
+        // Every vertex on the near side is where `forward` puts its longitude/latitude (the mesh
+        // works out its sines and cosines by row and column instead).
+        let ll = Extent::from_points(
+            rustgis_geom::merc_to_lonlat(Coord::new(merc.min_x, merc.min_y)),
+            rustgis_geom::merc_to_lonlat(Coord::new(merc.max_x, merc.max_y)),
+        );
+        for (p, uv) in m.pos.iter().zip(&m.uv) {
+            let lon = ll.min_x + ll.width() * f64::from(uv[0]);
+            let y = merc.max_y - merc.height() * f64::from(uv[1]);
+            let lat = rustgis_geom::merc_to_lonlat(Coord::new(0.0, y)).y;
+            if let Some((x, y)) = g.forward(Coord::new(lon, lat)) {
+                assert!((p[0] - x as f32).abs() < 0.01 && (p[1] - y as f32).abs() < 0.01, "{p:?} vs {x}, {y}");
+            }
+        }
         // Junk boxes give no mesh.
         assert!(g.drape_mesh(&Extent::EMPTY).indices.is_empty());
         assert!(g.drape_mesh(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0)).indices.is_empty());
@@ -654,11 +948,11 @@ mod tests {
 
     #[test]
     fn drag_rotates_and_degenerate_input_is_safe() {
-        let mut cam = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0 };
+        let mut cam = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
         Globe::drag(&mut cam, -100.0, 0.0, 800.0, 600.0);
         assert!(cam.center_lonlat().x > 0.0, "dragging left turns the globe east");
         Globe::drag(&mut cam, f64::NAN, 1e12, 800.0, 600.0);
-        let g = Globe::new(&Camera { center: Coord::new(f64::NAN, 0.0), res: 0.0 }, 0.0, 0.0);
+        let g = Globe::new(&Camera { center: Coord::new(f64::NAN, 0.0), res: 0.0, bearing: 0.0, pitch: 0.0 }, 0.0, 0.0);
         let _ = g.inverse(1.0, 1.0);
         let _ = g.forward(Coord::new(f64::NAN, f64::INFINITY));
         assert_eq!(densify([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.1).len(), 1);
