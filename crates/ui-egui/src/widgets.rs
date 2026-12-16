@@ -1365,11 +1365,7 @@ fn palette(ui: &mut Ui, id: egui::Id, color: rustgis_engine::map::Rgba) -> Optio
 }
 
 /// [`rgba_button`], with [`palette_button`]'s palette above the picker when `with_palette`.
-fn rgba_picker(
-    ui: &mut Ui,
-    color: rustgis_engine::map::Rgba,
-    with_palette: bool,
-) -> (Response, Option<rustgis_engine::map::Rgba>) {
+fn rgba_picker(ui: &mut Ui, color: rustgis_engine::map::Rgba, with_palette: bool) -> (Response, Option<rustgis_engine::map::Rgba>) {
     // The picker's own state while it shows this colour, as egui keeps it for its buttons: the hue
     // stays where it was on black or grey, which have none of their own.
     let id = ui.next_auto_id().with("rgba_button");
@@ -1416,15 +1412,12 @@ fn rgba_picker(
         // picker: the same popup id, so whether it is open is read as above.
         let popup_id = ui.auto_id_with("popup");
         let mut button = colour_well(ui, hsva.to_srgba_unmultiplied(), open);
-        let shown = egui::Popup::menu(&button)
-            .id(popup_id)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.spacing_mut().slider_width = 275.0;
-                let picked = palette(ui, popup_id, color);
-                let changed = egui::color_picker::color_picker_hsva_2d(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend);
-                (picked, changed)
-            });
+        let shown = egui::Popup::menu(&button).id(popup_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.spacing_mut().slider_width = 275.0;
+            let picked = palette(ui, popup_id, color);
+            let changed = egui::color_picker::color_picker_hsva_2d(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend);
+            (picked, changed)
+        });
         if let Some((picked, changed)) = shown.map(|s| s.inner) {
             if picked.is_some() {
                 from_palette = picked;
