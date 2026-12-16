@@ -1227,11 +1227,15 @@ pub fn typed_colour(text: &str, old: rustgis_engine::map::Rgba) -> Option<rustgi
     Some(if digits == 6 { preset_for([c.r(), c.g(), c.b()], old) } else { c })
 }
 
+/// Where the colours picked lately are kept: one list for every palette in the app.
+fn recent_colours_id() -> egui::Id {
+    egui::Id::unique("palette_recent_colours")
+}
+
 /// Adds `c` to the colours picked lately, kept for the session (not saved), newest first.
 fn remember_colour(ctx: &egui::Context, c: rustgis_engine::map::Rgba) {
-    let id = egui::Id::new("palette_recent_colours");
     ctx.data_mut(|d| {
-        let list = d.get_temp_mut_or_default::<Vec<[u8; 3]>>(id);
+        let list = d.get_temp_mut_or_default::<Vec<[u8; 3]>>(recent_colours_id());
         let rgb = [c.r(), c.g(), c.b()];
         list.retain(|k| *k != rgb);
         list.insert(0, rgb);
@@ -1316,7 +1320,7 @@ fn palette(ui: &mut Ui, id: egui::Id, color: rustgis_engine::map::Rgba) -> Optio
             }
         }
     });
-    let recent: Vec<[u8; 3]> = ui.data(|d| d.get_temp(egui::Id::new("palette_recent_colours"))).unwrap_or_default();
+    let recent: Vec<[u8; 3]> = ui.data(|d| d.get_temp(recent_colours_id())).unwrap_or_default();
     if !recent.is_empty() {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(tl!("Recent")).weak().small());
