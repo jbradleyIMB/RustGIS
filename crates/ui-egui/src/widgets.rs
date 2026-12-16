@@ -1169,6 +1169,203 @@ pub fn opaque_color_button(ui: &mut Ui, color: &mut egui::Color32) -> Response {
 /// A colour button for a symbol's fill, which may be transparent: its hue survives an opacity of
 /// 0, where `Color32` (and [`color_button`]) loses it. The colour picked, if one was.
 pub fn rgba_button(ui: &mut Ui, color: rustgis_engine::map::Rgba) -> (Response, Option<rustgis_engine::map::Rgba>) {
+    rgba_picker(ui, color, false)
+}
+
+/// [`rgba_button`] with a palette above its picker, as ArcGIS's colour menus have: preset colours,
+/// the ones picked lately and a hex box, each picked in one click. For a class's colour, where a
+/// colour is mostly chosen from a few, not mixed.
+pub fn palette_button(ui: &mut Ui, color: rustgis_engine::map::Rgba) -> (Response, Option<rustgis_engine::map::Rgba>) {
+    rgba_picker(ui, color, true)
+}
+
+/// The preset colours [`palette_button`] offers: a column for each of twelve hues, light to dark,
+/// then a row of greys from white to black.
+pub const PALETTE_HUES: [[[u8; 3]; 7]; 12] = [
+    [[255, 204, 204], [255, 153, 153], [255, 102, 102], [255, 0, 0], [204, 0, 0], [153, 0, 0], [102, 0, 0]],
+    [[255, 224, 204], [255, 194, 153], [255, 163, 102], [255, 128, 0], [204, 102, 0], [153, 77, 0], [102, 51, 0]],
+    [[255, 240, 204], [255, 224, 153], [255, 209, 102], [255, 191, 0], [204, 153, 0], [153, 115, 0], [102, 77, 0]],
+    [[255, 255, 204], [255, 255, 153], [255, 255, 102], [255, 255, 0], [204, 204, 0], [153, 153, 0], [102, 102, 0]],
+    [[230, 255, 204], [204, 255, 153], [179, 255, 102], [128, 255, 0], [102, 204, 0], [77, 153, 0], [51, 102, 0]],
+    [[204, 255, 204], [153, 255, 153], [102, 255, 102], [0, 200, 0], [0, 160, 0], [0, 120, 0], [0, 80, 0]],
+    [[204, 255, 240], [153, 255, 224], [102, 255, 209], [0, 230, 172], [0, 184, 138], [0, 138, 103], [0, 92, 69]],
+    [[204, 255, 255], [153, 255, 255], [102, 255, 255], [0, 230, 230], [0, 184, 184], [0, 138, 138], [0, 92, 92]],
+    [[204, 230, 255], [153, 204, 255], [102, 179, 255], [0, 128, 255], [0, 102, 204], [0, 77, 153], [0, 51, 102]],
+    [[204, 204, 255], [153, 153, 255], [102, 102, 255], [0, 0, 255], [0, 0, 204], [0, 0, 153], [0, 0, 102]],
+    [[230, 204, 255], [204, 153, 255], [179, 102, 255], [128, 0, 255], [102, 0, 204], [77, 0, 153], [51, 0, 102]],
+    [[255, 204, 240], [255, 153, 224], [255, 102, 209], [255, 0, 170], [204, 0, 136], [153, 0, 102], [102, 0, 68]],
+];
+pub const PALETTE_GREYS: [[u8; 3]; 12] = [
+    [255, 255, 255],
+    [232, 232, 232],
+    [209, 209, 209],
+    [186, 186, 186],
+    [163, 163, 163],
+    [140, 140, 140],
+    [117, 117, 117],
+    [94, 94, 94],
+    [71, 71, 71],
+    [48, 48, 48],
+    [25, 25, 25],
+    [0, 0, 0],
+];
+/// How many colours [`palette_button`] remembers as picked lately.
+const RECENT_COLOURS: usize = 12;
+
+/// A preset `rgb` picked for `old`: at `old`'s opacity, so a translucent polygon class stays as
+/// translucent, unless `old` was hidden (opacity 0), where the colour picked couldn't be seen.
+pub fn preset_for(rgb: [u8; 3], old: rustgis_engine::map::Rgba) -> rustgis_engine::map::Rgba {
+    let a = if old.a() == 0 { 255 } else { old.a() };
+    rustgis_engine::map::Rgba::new(rgb[0], rgb[1], rgb[2], a)
+}
+
+/// The colour typed in a palette's hex box for `old`: `#RRGGBB` at `old`'s opacity (as a preset
+/// is), `#RRGGBBAA` exactly; none for anything else.
+pub fn typed_colour(text: &str, old: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let c = rustgis_engine::map::Rgba::from_hex(text)?;
+    let digits = text.trim().trim_start_matches('#').len();
+    Some(if digits == 6 { preset_for([c.r(), c.g(), c.b()], old) } else { c })
+}
+
+/// Where the colours picked lately are kept: one list for every palette in the app.
+fn recent_colours_id() -> egui::Id {
+    egui::Id::unique("palette_recent_colours")
+}
+
+/// Adds `c` to the colours picked lately, kept for the session (not saved), newest first.
+fn remember_colour(ctx: &egui::Context, c: rustgis_engine::map::Rgba) {
+    ctx.data_mut(|d| {
+        let list = d.get_temp_mut_or_default::<Vec<[u8; 3]>>(recent_colours_id());
+        let rgb = [c.r(), c.g(), c.b()];
+        list.retain(|k| *k != rgb);
+        list.insert(0, rgb);
+        list.truncate(RECENT_COLOURS);
+    });
+}
+
+/// One preset swatch: a click picks it. Named by its hex for screen readers and tests.
+fn palette_swatch(ui: &mut Ui, rgb: [u8; 3], current: rustgis_engine::map::Rgba) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+    let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &hex));
+    let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let chosen = [current.r(), current.g(), current.b()] == rgb;
+    let stroke = if resp.hovered() || chosen {
+        Stroke::new(2.0, ui.visuals().strong_text_color())
+    } else {
+        Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+    };
+    ui.painter().rect(rect, CornerRadius::same(2), fill, stroke, egui::StrokeKind::Inside);
+    resp.on_hover_text(hex).clicked()
+}
+
+/// The button [`palette_button`] opens its popup from, as egui's colour button is (which egui
+/// keeps private): a colour well named "Color", its colour as text, the colour at its opacity on
+/// the left over a light and dark check, and at full opacity on the right.
+fn colour_well(ui: &mut Ui, srgba: [u8; 4], open: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), "Color");
+        let [r, g, b, a] = srgba;
+        info.current_text_value = Some(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"));
+        info
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = if open { &ui.visuals().widgets.open } else { ui.style().interact(&response) };
+        let rect = rect.expand(visuals.expansion);
+        let inner = rect.shrink(1.0);
+        let painter = ui.painter();
+        let [r, g, b, a] = srgba;
+        let (left, right) = inner.split_left_right_at_fraction(0.5);
+        // The check under the translucent half: light, then dark squares.
+        painter.rect_filled(left, CornerRadius::ZERO, egui::Color32::from_gray(230));
+        let side = (left.height() / 2.0).max(1.0);
+        let (mut x, mut col) = (left.min.x, 0);
+        while x < left.max.x {
+            for row in 0..2 {
+                if (col + row) % 2 == 1 {
+                    let min = pos2(x, left.min.y + side * row as f32);
+                    let square = Rect::from_min_max(min, pos2((x + side).min(left.max.x), (min.y + side).min(left.max.y)));
+                    painter.rect_filled(square, CornerRadius::ZERO, egui::Color32::from_gray(160));
+                }
+            }
+            x += side;
+            col += 1;
+        }
+        painter.rect_filled(left, CornerRadius::ZERO, egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+        painter.rect_filled(right, CornerRadius::ZERO, egui::Color32::from_rgb(r, g, b));
+        painter.rect_stroke(rect, visuals.corner_radius, (1.0, visuals.bg_fill), egui::StrokeKind::Inside);
+    }
+    response
+}
+
+/// The palette above [`palette_button`]'s picker: the colour picked in it, if one was.
+fn palette(ui: &mut Ui, id: egui::Id, color: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let mut picked = None;
+    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+    for row in 0..7 {
+        ui.horizontal(|ui| {
+            for hue in &PALETTE_HUES {
+                if palette_swatch(ui, hue[row], color) {
+                    picked = Some(preset_for(hue[row], color));
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for grey in PALETTE_GREYS {
+            if palette_swatch(ui, grey, color) {
+                picked = Some(preset_for(grey, color));
+            }
+        }
+    });
+    let recent: Vec<[u8; 3]> = ui.data(|d| d.get_temp(recent_colours_id())).unwrap_or_default();
+    if !recent.is_empty() {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tl!("Recent")).weak().small());
+        ui.horizontal(|ui| {
+            for rgb in recent {
+                if palette_swatch(ui, rgb, color) {
+                    picked = Some(preset_for(rgb, color));
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+    // The typing lives here while the box has focus; Enter or clicking away applies it.
+    let text_id = id.with("hex");
+    let typing = text_id.with("typing");
+    let focused = ui.memory(|m| m.has_focus(text_id));
+    let mut buf = (if focused { ui.data(|d| d.get_temp::<String>(typing)) } else { None }).unwrap_or_else(|| color.hex());
+    let mut bad = false;
+    ui.horizontal(|ui| {
+        ui.label(tl!("Hex"));
+        let r = ui.add(egui::TextEdit::singleline(&mut buf).id(text_id).char_limit(9).desired_width(90.0));
+        let r = r.on_hover_text(tl!("#RRGGBB, or #RRGGBBAA with opacity"));
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(typing, buf.clone()));
+        }
+        if r.lost_focus() {
+            ui.data_mut(|d| d.remove::<String>(typing));
+            match typed_colour(&buf, color) {
+                Some(c) if c != color => picked = Some(c),
+                Some(_) => {}
+                None => bad = true,
+            }
+        }
+        bad |= r.has_focus() && typed_colour(&buf, color).is_none() && buf.trim().trim_start_matches('#').len() >= 6;
+        if bad {
+            ui.colored_label(ui.visuals().error_fg_color, tl!("Not a color"));
+        }
+    });
+    ui.separator();
+    picked
+}
+
+/// [`rgba_button`], with [`palette_button`]'s palette above the picker when `with_palette`.
+fn rgba_picker(ui: &mut Ui, color: rustgis_engine::map::Rgba, with_palette: bool) -> (Response, Option<rustgis_engine::map::Rgba>) {
     // The picker's own state while it shows this colour, as egui keeps it for its buttons: the hue
     // stays where it was on black or grey, which have none of their own.
     let id = ui.next_auto_id().with("rgba_button");
@@ -1209,7 +1406,31 @@ pub fn rgba_button(ui: &mut Ui, color: rustgis_engine::map::Rgba) -> (Response, 
     if styles.is_some() {
         ui.ctx().global_style_mut(|style| style.visuals.numeric_color_space = egui::style::NumericColorSpace::Linear);
     }
-    let response = egui::color_picker::color_edit_button_hsva(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend);
+    let mut from_palette = None;
+    let response = if with_palette {
+        // egui's own button and popup (`color_edit_button_hsva`), with the palette above the
+        // picker: the same popup id, so whether it is open is read as above.
+        let popup_id = ui.auto_id_with("popup");
+        let mut button = colour_well(ui, hsva.to_srgba_unmultiplied(), open);
+        let shown = egui::Popup::menu(&button).id(popup_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.spacing_mut().slider_width = 275.0;
+            let picked = palette(ui, popup_id, color);
+            let changed = egui::color_picker::color_picker_hsva_2d(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend);
+            (picked, changed)
+        });
+        if let Some((picked, changed)) = shown.map(|s| s.inner) {
+            if picked.is_some() {
+                from_palette = picked;
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
+            if changed || picked.is_some() {
+                button.mark_changed();
+            }
+        }
+        button
+    } else {
+        egui::color_picker::color_edit_button_hsva(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend)
+    };
     if let Some(styles) = styles {
         // The popup's numeric-mode button can change both themes; restore both
         // immediately so no other picker or later frame inherits the override.
@@ -1217,10 +1438,20 @@ pub fn rgba_button(ui: &mut Ui, color: rustgis_engine::map::Rgba) -> (Response, 
             ui.ctx().set_style_of(theme, style);
         }
     }
-    let shown = picked_colour(hsva, before, color);
+    let shown = from_palette.unwrap_or_else(|| picked_colour(hsva, before, color));
     // egui's round trip through its own colour model can report a change that isn't one, every
     // frame the popup is open: only a colour that differs is picked.
     let picked = (response.changed() && shown != color).then_some(shown);
+    // A colour picked whole, from the palette or by a click: not each step of a drag.
+    if with_palette && let Some(c) = picked.filter(|_| from_palette.is_some() || !ui.input(|i| i.pointer.primary_down())) {
+        remember_colour(ui.ctx(), c);
+    }
+    if from_palette.is_some() {
+        // The picker shows the colour picked from the palette, not the one it held.
+        let mut h = egui::ecolor::Hsva::from_srgb([shown.r(), shown.g(), shown.b()]);
+        h.a = f32::from(shown.a()) / 255.0;
+        hsva = h;
+    }
     // Kept for the colour the caller holds next frame: the one picked, else this one.
     ui.data_mut(|d| d.insert_temp(id, (picked.unwrap_or(color).0, hsva)));
     (response, picked)
@@ -1238,6 +1469,29 @@ pub fn picked_colour(hsva: egui::ecolor::Hsva, before: egui::ecolor::Hsva, old: 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
+
+    /// A preset keeps the class's opacity, so a translucent polygon stays translucent, but a
+    /// hidden class (opacity 0) is shown in the colour picked.
+    #[test]
+    fn a_preset_keeps_the_opacity_of_a_shown_class() {
+        use rustgis_engine::map::Rgba;
+        assert_eq!(super::preset_for([0, 128, 255], Rgba::new(10, 20, 30, 150)), Rgba::new(0, 128, 255, 150));
+        assert_eq!(super::preset_for([0, 128, 255], Rgba::new(10, 20, 30, 0)), Rgba::new(0, 128, 255, 255));
+    }
+
+    /// The hex box takes #RRGGBB at the class's opacity, #RRGGBBAA exactly, with or without the
+    /// `#`, and nothing else.
+    #[test]
+    fn the_hex_box_reads_six_or_eight_digits() {
+        use rustgis_engine::map::Rgba;
+        let old = Rgba::new(1, 2, 3, 150);
+        assert_eq!(super::typed_colour("#3366CC", old), Some(Rgba::new(0x33, 0x66, 0xCC, 150)));
+        assert_eq!(super::typed_colour(" 3366cc ", old), Some(Rgba::new(0x33, 0x66, 0xCC, 150)));
+        assert_eq!(super::typed_colour("#3366CC80", old), Some(Rgba::new(0x33, 0x66, 0xCC, 0x80)));
+        for bad in ["", "#", "#36C", "#3366CG", "#3366CC8", "blue"] {
+            assert_eq!(super::typed_colour(bad, old), None, "{bad:?} is not a colour");
+        }
+    }
 
     /// A menu taller than the room under its button scrolls, with a scroll bar, and still closes as a
     /// menu does: not as it scrolls or on its scroll bar, but on a click in a row that doesn't close
